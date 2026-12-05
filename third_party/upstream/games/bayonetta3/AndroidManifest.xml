@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Experimental B3 shell: a launcher Activity (games/bayonetta3/java) in front of the NativeActivity. Build/package
+     success does not imply playable graphics. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.bayonetta3recomp"
+    android:versionCode="1"
+    android:versionName="0.1.0-dev">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <!-- Reading the data from Internal storage/Bayonetta 3, as the Hades and Wonder shells do: files pushed by adb
+         into the app's own Android/data folder on some devices stay owned by the shell user and the app cannot read
+         them (docs/archive/nvn/DEBUG-2.md, entry 78). The runtime opens the system dialog for this; from a PC the same grant
+         is the appops command MANAGE_EXTERNAL_STORAGE allow for the package. The app's external files folder needs none.
+    -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- The on-device setup (Setup.java) fetches one file: the Kraken decoder's source, pinned by its sha256, which
+         its license keeps out of the APK. The game itself uses no network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Update now: the new release's APK, downloaded by the launcher, handed to the installer (Updates.java). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Controller rumble: Vibrator/VibratorManager.vibrate of the controller (platform_android_rumble.cpp). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The on-phone setup goes on with the screen off or the app in the background (SetupService.java): a
+         foreground service with a progress notification, holding a partial wake lock while it compiles. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Shared NVN/Vulkan backend requests Vulkan 1.3; Android API 29 alone is insufficient. -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:label="Bayonetta 3 Recomp (Development)"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:debuggable="true"
+        android:isGame="true"
+        android:appCategory="game"
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <!-- Performance and Battery game modes for the system's game dashboard / the vendor's game space
+             (res/xml/game_mode_config.xml). -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+        <!-- The home screen (games/bayonetta3/java): data checks, the performance profile and a few settings, written to
+             <data root>/config.txt before it starts the game below. -->
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- The game: GameActivity (games/bayonetta3/java), a NativeActivity running libbayonetta3.so's android_main,
+             with the in-game menu (the controller's Guide button, or Back three times). In its own process, so Quit to launcher ends the
+             game and the launcher stays; singleTask, so starting it again while it runs brings the running game back.
+             Exported so scripts can start it directly with adb
+             (am start -n io.github.bayonetta3recomp/.GameActivity), skipping the launcher. -->
+        <activity
+            android:name=".GameActivity"
+            android:process=":game"
+            android:launchMode="singleTask"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+            <meta-data android:name="android.app.lib_name" android:value="bayonetta3" />
+        </activity>
+        <!-- The on-device setup (Setup.java), in an APK that carries the setup tools instead of the game. -->
+        <activity
+            android:name=".SetupActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" />
+        <service
+            android:name=".SetupService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <!-- The bug report zip, handed to the app picked in the share sheet (SupportProvider.java). -->
+        <provider
+            android:name=".SupportProvider"
+            android:authorities="io.github.bayonetta3recomp.support"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

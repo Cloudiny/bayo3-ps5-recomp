@@ -1,0 +1,131 @@
+"""Unit tests for bayo3-ps5-recomp (PPSA99204): VA layout, preflight, SPIR-V validator, and non-mutating staging."""
+
+from __future__ import annotations
+
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
+
+import bayo3_preflight_audit as preflight
+import build_bayo3_ps5 as bayo3_build
+import prepare_bayo3_shaders as bayo3_shaders
+
+
+def test_port_config_bayo3_identity() -> None:
+    cfg = json.loads((PROJECT_ROOT / "port_config.json").read_text(encoding="utf-8"))
+    assert cfg["slug"] == "bayo3"
+    assert cfg["title_id"] == "PPSA99204"
+    assert cfg["app_name"] == "PS5Bayo3Builder"
+    assert cfg["data_slug"] == "bayo3-ps5"
+    assert cfg["scenario"] == "cpp20_static_lifter"
+    assert cfg["flexible_memory_bytes"] == 1073741824
+
+
+def test_ps5_va_layout_invariants() -> None:
+    """All Bayonetta 3 PS5 guest VA regions must be <= 16 GiB, non-overlapping, and inside W3 [144, 256) GiB."""
+    hdr = (PROJECT_ROOT / "ps5" / "bayo3_ps5_va.h").read_text(encoding="utf-8")
+    defs = {
+        m.group(1): int(m.group(2), 16)
+        for m in re.finditer(r"#define\s+(BAYO3_PS5_\w+)\s+(0x[0-9A-Fa-f]+)ULL", hdr)
+    }
+    w3_start = 144 * (1 << 30)
+    w3_end = 256 * (1 << 30)
+    horizon_39bit = 1 << 39
+    max_chunk = 16 * (1 << 30)
+
+    regions = [
+        ("modules", defs["BAYO3_PS5_NX_BASE"], defs["BAYO3_PS5_MODULE_SIZE"]),
+        ("heap", defs["BAYO3_PS5_HEAP_BASE"], defs["BAYO3_PS5_HEAP_SIZE"]),
+        ("alias", defs["BAYO3_PS5_ALIAS_BASE"], defs["BAYO3_PS5_ALIAS_SIZE"]),
+        ("stack", defs["BAYO3_PS5_STACK_BASE"], defs["BAYO3_PS5_STACK_SIZE"]),
+        ("kernel", defs["BAYO3_PS5_KERNEL_BASE"], defs["BAYO3_PS5_KERNEL_SIZE"]),
+        ("thunk", defs["BAYO3_PS5_THUNK_BASE"], defs["BAYO3_PS5_THUNK_SIZE"]),
+    ]
+    regions.sort(key=lambda r: r[1])
+    for name, base, size in regions:
+        assert size <= max_chunk, f"{name} exceeds PS5 16 GiB reservation cap"
+        assert base >= w3_start, f"{name} below PS5 W3 window"
+        assert base + size <= w3_end, f"{name} exceeds PS5 W3 window"
+        assert base + size <= horizon_39bit, f"{name} exceeds 39-bit Horizon VA space"
+        assert (base & 0xFFFF) == 0, f"{name} not 64 KiB aligned"
+    for (_, b1, s1), (_, b2, _) in zip(regions, regions[1:]):
+        assert b1 + s1 <= b2, "VA regions overlap"
+
+
+def test_preflight_audit_structural_and_pkz(tmp_path: Path) -> None:
+    exefs = tmp_path / "exefs"
+    romfs = tmp_path / "romfs"
+    exefs.mkdir()
+    romfs.mkdir()
+    for mod in ("main", "subsdk0", "sdk"):
+        (exefs / mod).write_bytes(b"NSO0" + b"\x00" * 60)
+    (romfs / "core_000.pkz").write_bytes(b"pkzl")
+    # Valid minimal 32-byte pkzl v0x20000 header
+    pkz = struct.pack("<4sIQ4I", b"pkzl", 0x20000, 32, 0, 32, 0, 16)
+    (romfs / "root_000.pkz").write_bytes(pkz)
+
+    rep = preflight.audit_bayo3_dump(tmp_path, check_hashes=False)
+    assert rep["ok"] is True, rep["errors"]
+    assert rep["romfs_checks"]["root_000.pkz"]["ok"] is True
+
+    # Corrupt magic -> must fail
+    (romfs / "root_000.pkz").write_bytes(b"BAD!" + pkz[4:])
+    rep_bad = preflight.audit_bayo3_dump(tmp_path, check_hashes=False)
+    assert rep_bad["ok"] is False
+
+
+def test_spirv_structural_validator() -> None:
+    # Minimal valid SPIR-V: 5-word header + OpFunction (wc=5, op=54) + OpFunctionEnd (wc=1, op=56)
+    valid = struct.pack(
+        "<5I5II",
+        0x07230203, 0x00010500, 0, 10, 0,
+        (5 << 16) | 54, 1, 2, 0, 3,
+        (1 << 16) | 56,
+    )
+    ok, _ = bayo3_shaders.validate_spirv_bytes(valid)
+    assert ok is True
+
+    # Truncated OpFunctionEnd -> must fail
+    ok_trunc, _ = bayo3_shaders.validate_spirv_bytes(valid[:-4])
+    assert ok_trunc is False
+
+    # Bad magic -> must fail
+    ok_bad, _ = bayo3_shaders.validate_spirv_bytes(b"\x00" * 24)
+    assert ok_bad is False
+
+
+def test_non_mutating_ps5_header_staging(tmp_path: Path) -> None:
+    upstream_rt = PROJECT_ROOT / "third_party" / "upstream" / "runtime" / "include" / "nx" / "runtime.h"
+    before = upstream_rt.read_text(encoding="utf-8")
+    inc = bayo3_build.stage_ps5_headers(tmp_path)
+    staged = (inc / "nx" / "runtime.h").read_text(encoding="utf-8")
+    assert "#if defined(__PROSPERO__)" in staged
+    assert "BAYO3_PS5_HEAP_BASE" in staged
+    assert upstream_rt.read_text(encoding="utf-8") == before
+
+
+def test_gui_has_bayo3_umbran_violet_theme() -> None:
+    gui_src = (PROJECT_ROOT / "builder" / "gui.py").read_text(encoding="utf-8")
+    assert "#0c0814" in gui_src
+    assert "#c77dff" in gui_src
+    assert "#f5d380" in gui_src
+    assert "#0b1110" not in gui_src  # Never reuse template default green palette verbatim
+
+
+@pytest.mark.skipif(
+    not (PROJECT_ROOT / "third_party" / "ps5-sdk" / "tools" / "bin" / "clang").exists(),
+    reason="local ps5-sdk not present",
+)
+def test_ps5_cpp20_bridge_cross_compiles(tmp_path: Path) -> None:
+    sdk = bayo3_build.resolve_ps5_sdk()
+    objs = bayo3_build.verify_ps5_cpp_bridge(sdk, tmp_path)
+    assert len(objs) == 4
+    for obj in objs:
+        assert obj.is_file() and obj.stat().st_size > 0

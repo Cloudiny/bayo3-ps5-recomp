@@ -1,0 +1,638 @@
+/*
+ * bayo3-ps5-recomp — PlayStation 5 (Prospero) implementation of nx::plat::*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Implements the upstream bayo3-recomp host platform interface (third_party/upstream/runtime/src/platform.h)
+ * directly on PlayStation 5 native services (libkernel, libScePad, libSceAudioOut, VK_KHR_display)
+ * following every Golden Rule invariant:
+ *   - Lazy 64 KiB DMEM demand-commit + private-VA race-free zeroing (port_mem_ps5.c)
+ *   - FW 13.59 <= 16 GiB VA reservation chunking inside W3 [144, 256) GiB (bayo3_ps5_va.h)
+ *   - sceKernelReadTsc() calibrated monotonic clock (~11.8 ns)
+ *   - port_ps5_mem_back_range() before every pread() into guest VA
+ *   - Multi-drive storage discovery via port_ps5_data_root() + per-user saves
+ *   - Clean shell exit via sceSystemServiceLoadExec("exit", nullptr)
+ *   - Synchronous stderr suppression unless verbose.flag / BAYO3_VERBOSE=1
+ *   - 48 kHz stereo s16 AudioOut drain thread (prio 600) with 5333 us error pacing
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include <ps5platform/kernel.h>
+
+#include "bayo3_ps5_va.h"
+#include "port_plat_ps5.h"
+#include "platform.h"
+
+extern "C" {
+int32_t sceSystemServiceLoadExec(const char *path, const char *const *argv);
+int32_t sceSystemServiceHideSplashScreen(void);
+uint64_t sceKernelReadTsc(void);
+uint64_t sceKernelGetTscFrequency(void);
+int32_t sceKernelUsleep(uint32_t microseconds);
+int32_t sceKernelMprotect(const void *addr, size_t len, int prot);
+int32_t scePthreadRename(pthread_t thread, const char *name);
+int32_t scePthreadSetprio(pthread_t thread, int prio);
+
+/* libSceAudioOut (48 kHz stereo s16, 256-frame grain) */
+int32_t sceAudioOutInit(void);
+int32_t sceAudioOutOpen(int32_t user_id, int32_t type, int32_t index, uint32_t len, uint32_t freq, uint32_t param);
+int32_t sceAudioOutOutput(int32_t handle, const void *ptr);
+int32_t sceAudioOutClose(int32_t handle);
+
+/* libSceUserService / libScePad */
+int32_t sceUserServiceGetInitialUser(int32_t *user_id);
+int32_t scePadInit(void);
+int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
+int32_t scePadReadState(int32_t handle, void *data);
+}
+
+namespace nx::plat {
+
+/* Implemented in ps5/vk_wsi_ps5.cpp */
+void ps5_wsi_get_extent(uint32_t &w, uint32_t &h);
+uint32_t ps5_wsi_get_refresh_hz();
+
+namespace {
+
+constexpr uint64_t kPs5PageMask = PORT_PS5_PAGE_SIZE - 1ULL;
+constexpr int kSceProtNone = 0x00;
+
+/* Calibrated TSC state (Golden Rule §6) */
+std::atomic<uint64_t> g_tsc_freq{0};
+std::atomic<bool> g_verbose_checked{false};
+std::atomic<bool> g_verbose_enabled{false};
+
+bool is_verbose_logging_enabled() {
+    if (!g_verbose_checked.load(std::memory_order_acquire)) {
+        bool v = false;
+        const char *env = std::getenv("BAYO3_VERBOSE");
+        if (env && env[0] == '1') {
+            v = true;
+        } else {
+            std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
+            struct stat st{};
+            if (stat(flag_path.c_str(), &st) == 0) {
+                v = true;
+            }
+        }
+        g_verbose_enabled.store(v, std::memory_order_release);
+        g_verbose_checked.store(true, std::memory_order_release);
+    }
+    return g_verbose_enabled.load(std::memory_order_relaxed);
+}
+
+/* Settings loaded once from <data_root>/bayo3.ini or /app0/bayo3.ini */
+std::mutex g_ini_lock;
+bool g_ini_loaded = false;
+std::unordered_map<std::string, std::string> g_ini_values;
+
+std::string trim_copy(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+void load_ini_locked() {
+    if (g_ini_loaded) return;
+    g_ini_loaded = true;
+    const std::string candidates[] = {
+        std::string(port_ps5_data_root()) + "/bayo3.ini",
+        std::string("/app0/bayo3.ini"),
+    };
+    for (const auto &path : candidates) {
+        FILE *f = std::fopen(path.c_str(), "rb");
+        if (!f) continue;
+        char line[512];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s = trim_copy(line);
+            if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
+            size_t eq = s.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trim_copy(s.substr(0, eq));
+            std::string v = trim_copy(s.substr(eq + 1));
+            if (!k.empty() && g_ini_values.find(k) == g_ini_values.end()) {
+                g_ini_values[k] = v;
+            }
+        }
+        std::fclose(f);
+    }
+}
+
+/* Minimal ScePadData binary layout matching PS5 ABI (Golden Rule §13.B.9) */
+struct alignas(8) Ps5PadData {
+    uint32_t buttons;
+    uint8_t lx, ly, rx, ry;
+    uint8_t l2, r2;
+    uint8_t pad_a[0x5E];
+    uint8_t connected;
+    uint8_t pad_b[0x03];
+    uint32_t connected_count;
+    uint8_t pad_c[0x40];
+};
+static_assert(offsetof(Ps5PadData, connected_count) == 0x6C || offsetof(Ps5PadData, connected) == 0x68,
+              "PS5 ScePadData layout check");
+
+std::mutex g_pad_init_lock;
+int32_t g_pad_handle = -1;
+bool g_pad_init_tried = false;
+
+void ensure_pad_open() {
+    std::lock_guard<std::mutex> lk(g_pad_init_lock);
+    if (g_pad_init_tried) return;
+    g_pad_init_tried = true;
+    scePadInit();
+    int32_t uid = 0xFF;
+    if (sceUserServiceGetInitialUser(&uid) < 0) {
+        uid = 0xFF;
+    }
+    g_pad_handle = scePadOpen(uid, 0, 0, nullptr);
+}
+
+/* Lock-free 4096-frame stereo s16 AudioOut ring buffer (Golden Rule §2.6 & §13.B.7) */
+constexpr uint32_t kAudioRingFrames = 4096u;
+constexpr uint32_t kAudioGrainFrames = 256u;
+int16_t g_audio_ring[kAudioRingFrames * 2u];
+std::atomic<uint32_t> g_audio_rd{0};
+std::atomic<uint32_t> g_audio_wr{0};
+std::atomic<bool> g_audio_paused{false};
+std::atomic<bool> g_audio_running{false};
+AudioDone g_audio_done_cb = nullptr;
+int32_t g_audio_handle = -1;
+
+void *audio_drain_thread(void * /*arg*/) {
+    scePthreadRename(pthread_self(), "bayo3_audio_ps5");
+    scePthreadSetprio(pthread_self(), 600);
+    int16_t grain[kAudioGrainFrames * 2u];
+
+    while (g_audio_running.load(std::memory_order_acquire)) {
+        if (g_audio_paused.load(std::memory_order_relaxed)) {
+            std::memset(grain, 0, sizeof(grain));
+        } else {
+            uint32_t rd = g_audio_rd.load(std::memory_order_relaxed);
+            uint32_t wr = g_audio_wr.load(std::memory_order_acquire);
+            uint32_t avail = wr - rd;
+            uint32_t take = std::min(avail, kAudioGrainFrames);
+            for (uint32_t i = 0; i < take; ++i) {
+                uint32_t idx = (rd + i) & (kAudioRingFrames - 1u);
+                grain[i * 2u + 0u] = g_audio_ring[idx * 2u + 0u];
+                grain[i * 2u + 1u] = g_audio_ring[idx * 2u + 1u];
+            }
+            if (take < kAudioGrainFrames) {
+                std::memset(&grain[take * 2u], 0, (kAudioGrainFrames - take) * 2u * sizeof(int16_t));
+            }
+            g_audio_rd.store(rd + take, std::memory_order_release);
+        }
+
+        if (g_audio_handle >= 0) {
+            if (sceAudioOutOutput(g_audio_handle, grain) < 0) {
+                /* Golden Rule §13.B.7: pace error at 1 grain (5333 us) so prio-600 never spin-starves */
+                sceKernelUsleep(5333u);
+            }
+        } else {
+            sceKernelUsleep(5333u);
+        }
+    }
+    return nullptr;
+}
+
+struct ThreadStartCtx {
+    ThreadFn fn;
+    void *arg;
+};
+
+void *thread_trampoline(void *p) {
+    auto *ctx = static_cast<ThreadStartCtx *>(p);
+    ThreadFn fn = ctx->fn;
+    void *arg = ctx->arg;
+    delete ctx;
+    fn(arg);
+    return nullptr;
+}
+
+std::atomic<int> g_model_lod{0};
+std::atomic<int> g_film_grain_off{0};
+std::mutex g_page_watch_mtx;
+int g_dummy_window_token = 1;
+
+}  // namespace
+
+/* ---- memory: fixed-address reservations (<= 16 GiB chunks on PS5 FW 13.59) ---- */
+
+bool reserve(uint64_t addr, uint64_t size) {
+    uint64_t cur = addr;
+    uint64_t rem = size;
+    while (rem > 0) {
+        uint64_t chunk = std::min<uint64_t>(rem, BAYO3_PS5_MAX_RESERVE_CHUNK);
+        void *req = reinterpret_cast<void *>(cur);
+        int rc = sceKernelReserveVirtualRange(&req, static_cast<size_t>(chunk), 0, PORT_PS5_DIRECT_UNIT);
+        if (rc != 0 || reinterpret_cast<uint64_t>(req) != cur) {
+            return false;
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+bool commit(uint64_t addr, uint64_t size) {
+    if (size == 0) return true;
+    uint64_t a = addr & ~kPs5PageMask;
+    uint64_t e = (addr + size + kPs5PageMask) & ~kPs5PageMask;
+    return port_ps5_mem_back_range(a, e - a, 1) == 0;
+}
+
+void decommit(uint64_t addr, uint64_t size) {
+    if (size == 0) return;
+    uint64_t first = (addr + kPs5PageMask) & ~kPs5PageMask;
+    uint64_t last = (addr + size) & ~kPs5PageMask;
+    if (first > addr && addr < addr + size) {
+        uint64_t n = std::min(first, addr + size) - addr;
+        std::memset(reinterpret_cast<void *>(addr), 0, static_cast<size_t>(n));
+    }
+    if (last > first) {
+        (void)sceKernelMprotect(reinterpret_cast<void *>(first), static_cast<size_t>(last - first), kSceProtNone);
+    }
+    if (addr + size > last && last >= first) {
+        uint64_t n = (addr + size) - last;
+        std::memset(reinterpret_cast<void *>(last), 0, static_cast<size_t>(n));
+    }
+}
+
+bool reserve_guest_layout() {
+    return true;
+}
+
+/* ---- threads and time ---- */
+
+void start_thread(ThreadFn fn, void *arg, size_t stack_size) {
+    pthread_t tid{};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    size_t req = stack_size ? stack_size : PORT_PS5_GUEST_STACK_B;
+    size_t capped = port_ps5_stack_cap_for_name("bayo3_guest", req);
+    if (capped < PORT_PS5_MIN_STACK_B) capped = PORT_PS5_MIN_STACK_B;
+    pthread_attr_setstacksize(&attr, capped);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    auto *ctx = new ThreadStartCtx{fn, arg};
+    if (pthread_create(&tid, &attr, thread_trampoline, ctx) != 0) {
+        delete ctx;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+[[noreturn]] void exit_thread() {
+    pthread_exit(nullptr);
+}
+
+[[noreturn]] void exit_process(int code) {
+    if (code == 0) {
+        /* Golden Rule §2.5: clean shell return without CE-108255-1 */
+        (void)sceSystemServiceLoadExec("exit", nullptr);
+    }
+    _exit(code);
+}
+
+void sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    uint32_t us = static_cast<uint32_t>(std::min<int64_t>(ns / 1000, 1000000));
+    if (us == 0) us = 1;
+    sceKernelUsleep(us);
+}
+
+void yield() {
+    sched_yield();
+}
+
+void set_thread_name(const char *name) {
+    if (name && *name) {
+        (void)scePthreadRename(pthread_self(), name);
+    }
+}
+
+int64_t current_thread_id() {
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+}
+
+bool profile(const int64_t * /*tids*/, const uint64_t *const * /*guest_lr*/, size_t /*count*/,
+             int /*seconds*/, const std::string & /*path*/) {
+    return false;
+}
+
+uint64_t monotonic_ns() {
+    uint64_t freq = g_tsc_freq.load(std::memory_order_relaxed);
+    if (freq == 0) {
+        freq = sceKernelGetTscFrequency();
+        if (freq == 0) freq = 1000000000ULL;
+        g_tsc_freq.store(freq, std::memory_order_relaxed);
+    }
+    uint64_t tsc = sceKernelReadTsc();
+    __uint128_t num = static_cast<__uint128_t>(tsc) * 1000000000ULL;
+    return static_cast<uint64_t>(num / freq);
+}
+
+/* ---- files ---- */
+
+FILE *fopen_utf8(const std::string &path, const char *mode) {
+    return std::fopen(path.c_str(), mode);
+}
+
+int64_t ftell64(FILE *f) {
+    return static_cast<int64_t>(ftello(f));
+}
+
+int fseek64(FILE *f, int64_t off, int origin) {
+    return fseeko(f, static_cast<off_t>(off), origin);
+}
+
+uint64_t read_at(FILE *f, int64_t off, void *buf, uint64_t size) {
+    if (!f || !buf || size == 0) return 0;
+    /* Golden Rule §6: back lazy guest VA pages before pread() so PS5 kernel never returns EFAULT */
+    (void)port_ps5_mem_back_range(reinterpret_cast<uint64_t>(buf), size, 1);
+    int fd = fileno(f);
+    if (fd < 0) return 0;
+    uint64_t total = 0;
+    auto *dst = static_cast<uint8_t *>(buf);
+    while (total < size) {
+        ssize_t n = pread(fd, dst + total, static_cast<size_t>(size - total), static_cast<off_t>(off + total));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += static_cast<uint64_t>(n);
+    }
+    return total;
+}
+
+bool make_dirs(const std::string &path) {
+    if (path.empty()) return false;
+    std::string cur;
+    cur.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            (void)mkdir(cur.c_str(), 0755);
+        }
+    }
+    if (mkdir(path.c_str(), 0755) == 0 || errno == EEXIST) {
+        return true;
+    }
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* ---- output & settings ---- */
+
+void log_line(const char *line) {
+    if (!line || !*line) return;
+    if (!is_verbose_logging_enabled()) return;
+    port_ps5_klog(line);
+}
+
+std::string data_root() {
+    return std::string(port_ps5_data_root());
+}
+
+std::string setting(const std::string &key) {
+    std::string upper;
+    upper.reserve(key.size());
+    for (char ch : key) upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+
+    std::string env_bayo = "BAYO3_" + upper;
+    if (const char *v = std::getenv(env_bayo.c_str())) return std::string(v);
+    std::string env_nx = "NX_" + upper;
+    if (const char *v = std::getenv(env_nx.c_str())) return std::string(v);
+
+    std::lock_guard<std::mutex> lk(g_ini_lock);
+    load_ini_locked();
+    auto it = g_ini_values.find(key);
+    if (it != g_ini_values.end()) return it->second;
+    return {};
+}
+
+/* ---- display, input, audio ---- */
+
+void *create_window() {
+    (void)sceSystemServiceHideSplashScreen();
+    return &g_dummy_window_token;
+}
+
+void release_window(void * /*w*/) {}
+
+uint64_t window_generation() {
+    return 1;
+}
+
+bool window_minimized() {
+    return false;
+}
+
+void window_size(uint32_t &w, uint32_t &h) {
+    ps5_wsi_get_extent(w, h);
+}
+
+void screen_size(uint32_t &w, uint32_t &h) {
+    ps5_wsi_get_extent(w, h);
+}
+
+uint32_t screen_refresh_hz() {
+    return ps5_wsi_get_refresh_hz();
+}
+
+const uint8_t *settings_panel(uint32_t /*target_h*/, uint32_t &w, uint32_t &h, uint64_t &version) {
+    w = 0;
+    h = 0;
+    version = 0;
+    return nullptr;
+}
+
+bool settings_panel_open() {
+    return false;
+}
+
+float default_render_scale() {
+    return 1.0f;
+}
+
+void read_pad(PadState &p) {
+    p = PadState{};
+    ensure_pad_open();
+    if (g_pad_handle < 0) return;
+
+    Ps5PadData d{};
+    if (scePadReadState(g_pad_handle, &d) < 0 || !d.connected) {
+        return;
+    }
+
+    const uint32_t b = d.buttons;
+    /* PS5 DualSense -> Switch Npad mapping (O=A right, X=B bottom, Triangle=X top, Square=Y left) */
+    if (b & 0x00002000u) p.buttons |= kA;       /* Circle */
+    if (b & 0x00004000u) p.buttons |= kB;       /* Cross */
+    if (b & 0x00001000u) p.buttons |= kX;       /* Triangle */
+    if (b & 0x00008000u) p.buttons |= kY;       /* Square */
+    if (b & 0x00000002u) p.buttons |= kStickL;  /* L3 */
+    if (b & 0x00000004u) p.buttons |= kStickR;  /* R3 */
+    if (b & 0x00000400u) p.buttons |= kL;       /* L1 */
+    if (b & 0x00000800u) p.buttons |= kR;       /* R1 */
+    if (b & 0x00000100u || d.l2 > 32) p.buttons |= kZL;
+    if (b & 0x00000200u || d.r2 > 32) p.buttons |= kZR;
+    if (b & 0x00000008u) p.buttons |= kPlus;    /* Options */
+    if (b & 0x00100000u) p.buttons |= kMinus;   /* Touchpad click */
+    if (b & 0x00000080u) p.buttons |= kLeft;
+    if (b & 0x00000010u) p.buttons |= kUp;
+    if (b & 0x00000020u) p.buttons |= kRight;
+    if (b & 0x00000040u) p.buttons |= kDown;
+
+    auto axis = [](uint8_t v) -> int32_t {
+        int32_t centered = (static_cast<int32_t>(v) - 128) * 256;
+        return std::clamp(centered, -kStickMax, kStickMax);
+    };
+    p.lx = axis(d.lx);
+    p.ly = -axis(d.ly);
+    p.rx = axis(d.rx);
+    p.ry = -axis(d.ry);
+}
+
+size_t touch_sprites(OverlaySprite * /*out*/, size_t /*max*/) {
+    return 0;
+}
+
+void perf_hint_thread() {}
+void perf_hint_frame(int64_t /*ns*/) {}
+void gpu_turbo() {}
+void frame_thread_tick(int /*role*/) {}
+void frame_presented() {}
+void request_performance_profile() {}
+
+/* ---- write_watch / page_watch / late_guard (16 KiB PS5 hardware pages) ---- */
+
+bool write_watch_add(uint64_t /*addr*/, uint64_t /*size*/) { return false; }
+void write_watch_remove(uint64_t /*addr*/) {}
+bool write_watch_take(uint64_t /*addr*/, uint64_t *lo, uint64_t *hi) {
+    if (lo) *lo = 0;
+    if (hi) *hi = UINT64_MAX;
+    return true;
+}
+bool write_watch_fault(void * /*at*/) { return false; }
+
+bool page_watch_on() { return false; }
+uint64_t page_watch_protect(uint64_t /*addr*/, uint64_t /*size*/) { return 0; }
+bool page_watch_written(uint64_t /*addr*/, uint64_t /*size*/, uint64_t /*stamp*/) { return true; }
+void page_watch_lock() { g_page_watch_mtx.lock(); }
+void page_watch_unlock() { g_page_watch_mtx.unlock(); }
+void page_watch_forget_locked(uint64_t /*addr*/, uint64_t /*size*/) {}
+void page_watch_host_write(const void * /*p*/, uint64_t /*size*/) {}
+PageWatchStats page_watch_stats() { return {}; }
+bool page_watch_fault(uint64_t /*page*/) { return false; }
+long page_watch_win_handler(void * /*exception_pointers*/) { return 0; }
+
+bool late_guard_on() { return false; }
+uint64_t late_guard_add(uint64_t /*addr*/, uint64_t /*size*/) { return 0; }
+uint32_t late_guard_open(LateGuardEvent * /*out*/, uint32_t /*room*/) { return 0; }
+bool late_guard_fault(void * /*at*/, bool /*write*/, uint64_t /*pc*/) { return false; }
+WriteWatchSnapshot write_watch_snapshot() { return {}; }
+
+bool headless() {
+    const char *e = std::getenv("NX_HEADLESS");
+    return e && e[0] == '1';
+}
+
+int model_lod() { return g_model_lod.load(std::memory_order_relaxed); }
+void set_model_lod(int v) { g_model_lod.store(v ? 1 : 0, std::memory_order_relaxed); }
+int film_grain_off() { return g_film_grain_off.load(std::memory_order_relaxed); }
+void set_film_grain_off(int v) { g_film_grain_off.store(v ? 1 : 0, std::memory_order_relaxed); }
+
+void start_code_preload() {}
+
+void lower_thread_priority() {
+    /* Golden Rule §3: prio 735 strictly reserved for background/I/O threads */
+    (void)scePthreadSetprio(pthread_self(), 735);
+}
+
+void thread_counters(uint64_t &cpu_ns, long faults[2], long switches[2]) {
+    cpu_ns = 0;
+    faults[0] = faults[1] = 0;
+    switches[0] = switches[1] = 0;
+}
+
+void input_script(PadState & /*p*/) {}
+
+/* ---- audio: 48 kHz s16 stereo over libSceAudioOut ---- */
+
+bool audio_open(AudioDone done) {
+    g_audio_done_cb = done;
+    sceAudioOutInit();
+    int32_t uid = 0xFF;
+    if (sceUserServiceGetInitialUser(&uid) < 0) uid = 0xFF;
+    /* param=1 -> stereo s16 48 kHz, 256-frame grain */
+    g_audio_handle = sceAudioOutOpen(uid, 0, 0, kAudioGrainFrames, 48000u, 1u);
+    if (g_audio_handle < 0) {
+        return false;
+    }
+    g_audio_running.store(true, std::memory_order_release);
+    pthread_t tid{};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256u << 10);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, audio_drain_thread, nullptr) != 0) {
+        /* Golden Rule §13.B.7: close handle immediately on pthread_create failure */
+        g_audio_running.store(false, std::memory_order_release);
+        sceAudioOutClose(g_audio_handle);
+        g_audio_handle = -1;
+        pthread_attr_destroy(&attr);
+        return false;
+    }
+    pthread_attr_destroy(&attr);
+    return true;
+}
+
+bool audio_submit(const void *data, size_t bytes, void *ctx) {
+    if (g_audio_handle < 0 || !data || bytes < 4) return false;
+    const auto *src = static_cast<const int16_t *>(data);
+    uint32_t frames = static_cast<uint32_t>(bytes / 4u);
+    uint32_t wr = g_audio_wr.load(std::memory_order_relaxed);
+    uint32_t rd = g_audio_rd.load(std::memory_order_acquire);
+    uint32_t free_frames = kAudioRingFrames - (wr - rd);
+    uint32_t put = std::min(frames, free_frames);
+    for (uint32_t i = 0; i < put; ++i) {
+        uint32_t idx = (wr + i) & (kAudioRingFrames - 1u);
+        g_audio_ring[idx * 2u + 0u] = src[i * 2u + 0u];
+        g_audio_ring[idx * 2u + 1u] = src[i * 2u + 1u];
+    }
+    g_audio_wr.store(wr + put, std::memory_order_release);
+    if (g_audio_done_cb) {
+        g_audio_done_cb(ctx);
+    }
+    return true;
+}
+
+uint32_t audio_queued() {
+    uint32_t wr = g_audio_wr.load(std::memory_order_acquire);
+    uint32_t rd = g_audio_rd.load(std::memory_order_acquire);
+    return wr - rd;
+}
+
+void audio_pause(bool paused) {
+    g_audio_paused.store(paused, std::memory_order_release);
+}
+
+}  // namespace nx::plat

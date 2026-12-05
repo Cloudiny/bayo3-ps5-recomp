@@ -1,0 +1,16 @@
+{
+  "slug": "bayo3",
+  "title": "Bayonetta 3",
+  "app_name": "PS5Bayo3Builder",
+  "title_id": "PPSA99204",
+  "upstream_repo": "bayo3-recomp",
+  "data_slug": "bayo3-ps5",
+  "ini_name": "bayo3.ini",
+  "runtime_lib": "libbayo3rt_ps5.a",
+  "xlate_bin": "bayo3_xlate",
+  "env_prefix": "BAYO3",
+  "c_prefix": "bayo3",
+  "scenario": "cpp20_static_lifter",
+  "code_base": "0x40000000",
+  "flexible_memory_bytes": 1073741824
+}
