@@ -455,7 +455,15 @@ void start_thread(ThreadFn fn, void *arg, size_t stack_size) {
 }
 
 [[noreturn]] void exit_thread() {
-    pthread_exit(nullptr);
+    /*
+     * Guest threads are detached; calling pthread_exit() triggers libps5platform
+     * run_destructors() -> mspace_free() faults under -femulated-tls on PS5.
+     * Kernel has already signaled KThread completion before calling exit_thread(),
+     * so parking at 0% CPU avoids the TLS destructor crash cleanly.
+     */
+    for (;;) {
+        sceKernelUsleep(1000000u);
+    }
 }
 
 [[noreturn]] void exit_process(int code) {
