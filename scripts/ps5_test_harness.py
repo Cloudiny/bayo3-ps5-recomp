@@ -155,16 +155,14 @@ def pull_logs(host: str, ftp_port: int, data_root: str, out_dir: Path, tail: int
     try:
         names: list[str] = []
         try:
-            listing: list[str] = []
-            c.retrlines(f"LIST {data_root}/logs", listing.append)
-            for ln in listing:
-                parts = ln.split()
-                if parts and parts[-1].endswith(".log"):
-                    names.append(f"{data_root}/logs/{parts[-1]}")
+            c.cwd(f"{data_root}/logs")
+            for name, _facts in c.mlsd():
+                if name.endswith(".log"):
+                    names.append(f"{data_root}/logs/{name}")
         except Exception:
             pass
         if not names:
-            names = [f"{data_root}/logs/app.log", f"{data_root}/logs/ps5.log"]
+            names = [f"{data_root}/logs/bayo3_boot.log", f"{data_root}/logs/app.log", f"{data_root}/logs/ps5.log"]
         for remote in names:
             if not remote.endswith(".log"):
                 continue

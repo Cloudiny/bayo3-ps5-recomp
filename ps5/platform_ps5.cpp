@@ -123,8 +123,11 @@ size_t port_ps5_stack_cap_for_name(const char * /*name*/, size_t requested) {
     return requested;
 }
 
+int32_t sceKernelMprotect(const void *addr, size_t len, int prot);
+
 static std::mutex g_backed_units_mtx;
 static std::unordered_set<uint64_t> g_backed_units;
+static std::unordered_set<uint64_t> g_decommitted_units;
 
 int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
     if (n == 0) return 0;
@@ -138,6 +141,14 @@ int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
     uint64_t cur = start;
     while (cur < end) {
         if (g_backed_units.find(cur) != g_backed_units.end()) {
+            if (g_decommitted_units.find(cur) != g_decommitted_units.end()) {
+                (void)sceKernelMprotect(reinterpret_cast<void *>(cur), static_cast<size_t>(unit), 0x01 | 0x02);
+                std::memset(reinterpret_cast<void *>(cur), 0, static_cast<size_t>(unit));
+                if (!require_rw) {
+                    (void)sceKernelMprotect(reinterpret_cast<void *>(cur), static_cast<size_t>(unit), prot);
+                }
+                g_decommitted_units.erase(cur);
+            }
             cur += unit;
             continue;
         }
@@ -164,6 +175,7 @@ int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
         }
         for (uint64_t u = cur; u < run_end; u += unit) {
             g_backed_units.insert(u);
+            g_decommitted_units.erase(u);
         }
         cur = run_end;
     }
@@ -390,18 +402,33 @@ bool commit(uint64_t addr, uint64_t size) {
 
 void decommit(uint64_t addr, uint64_t size) {
     if (size == 0) return;
-    uint64_t first = (addr + kPs5PageMask) & ~kPs5PageMask;
-    uint64_t last = (addr + size) & ~kPs5PageMask;
-    if (first > addr && addr < addr + size) {
-        uint64_t n = std::min(first, addr + size) - addr;
-        std::memset(reinterpret_cast<void *>(addr), 0, static_cast<size_t>(n));
+    const uint64_t unit = PORT_PS5_DIRECT_UNIT;
+    const uint64_t end = addr + size;
+    uint64_t first = (addr + unit - 1ULL) & ~(unit - 1ULL);
+    uint64_t last = end & ~(unit - 1ULL);
+    std::lock_guard<std::mutex> lk(g_backed_units_mtx);
+    if (first > addr) {
+        uint64_t head_unit = addr & ~(unit - 1ULL);
+        uint64_t n = std::min(first, end) - addr;
+        if (g_backed_units.find(head_unit) != g_backed_units.end() &&
+            g_decommitted_units.find(head_unit) == g_decommitted_units.end()) {
+            std::memset(reinterpret_cast<void *>(addr), 0, static_cast<size_t>(n));
+        }
     }
-    if (last > first) {
-        (void)sceKernelMprotect(reinterpret_cast<void *>(first), static_cast<size_t>(last - first), kSceProtNone);
+    for (uint64_t u = first; u < last; u += unit) {
+        if (g_backed_units.find(u) != g_backed_units.end() &&
+            g_decommitted_units.find(u) == g_decommitted_units.end()) {
+            (void)sceKernelMprotect(reinterpret_cast<void *>(u), static_cast<size_t>(unit), kSceProtNone);
+            g_decommitted_units.insert(u);
+        }
     }
-    if (addr + size > last && last >= first) {
-        uint64_t n = (addr + size) - last;
-        std::memset(reinterpret_cast<void *>(last), 0, static_cast<size_t>(n));
+    if (end > last && last >= first) {
+        uint64_t tail_unit = last;
+        uint64_t n = end - last;
+        if (g_backed_units.find(tail_unit) != g_backed_units.end() &&
+            g_decommitted_units.find(tail_unit) == g_decommitted_units.end()) {
+            std::memset(reinterpret_cast<void *>(last), 0, static_cast<size_t>(n));
+        }
     }
 }
 
@@ -493,8 +520,11 @@ int fseek64(FILE *f, int64_t off, int origin) {
 
 uint64_t read_at(FILE *f, int64_t off, void *buf, uint64_t size) {
     if (!f || !buf || size == 0) return 0;
-    /* Golden Rule §6: back lazy guest VA pages before pread() so PS5 kernel never returns EFAULT */
-    (void)port_ps5_mem_back_range(reinterpret_cast<uint64_t>(buf), size, 1);
+    /* Golden Rule §6: back lazy guest VA pages before pread(), NEVER host heap/stack pointers! */
+    const uint64_t addr = reinterpret_cast<uint64_t>(buf);
+    if (addr >= BAYO3_PS5_NX_BASE && addr < BAYO3_PS5_THUNK_BASE) {
+        (void)port_ps5_mem_back_range(addr, size, 1);
+    }
     int fd = fileno(f);
     if (fd < 0) return 0;
     uint64_t total = 0;
@@ -621,8 +651,68 @@ float default_render_scale() {
     return 1.0f;
 }
 
+static uint64_t g_cmd_input_buttons = 0;
+static uint64_t g_cmd_input_until_ns = 0;
+static uint64_t g_cmd_input_last_poll_ns = 0;
+
+static uint64_t cmd_input_now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+}
+
+static void poll_cmd_input_file(uint64_t now) {
+    if (now < g_cmd_input_last_poll_ns + 50000000ULL) return;
+    g_cmd_input_last_poll_ns = now;
+    char path[300];
+    std::snprintf(path, sizeof(path), "%s/cmd_input.txt", port_ps5_data_root());
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return;
+    char line[128] = {0};
+    if (std::fgets(line, sizeof(line), f)) {
+        char btn[64] = {0};
+        unsigned ms = 200;
+        if (std::sscanf(line, "%63s %u", btn, &ms) >= 1) {
+            uint64_t mask = 0;
+            if (std::strcmp(btn, "CIRCLE") == 0 || std::strcmp(btn, "A") == 0) mask = kA;
+            else if (std::strcmp(btn, "CROSS") == 0 || std::strcmp(btn, "B") == 0) mask = kB;
+            else if (std::strcmp(btn, "TRIANGLE") == 0 || std::strcmp(btn, "X") == 0) mask = kX;
+            else if (std::strcmp(btn, "SQUARE") == 0 || std::strcmp(btn, "Y") == 0) mask = kY;
+            else if (std::strcmp(btn, "PLUS") == 0 || std::strcmp(btn, "OPTIONS") == 0 || std::strcmp(btn, "START") == 0) mask = kPlus;
+            else if (std::strcmp(btn, "MINUS") == 0 || std::strcmp(btn, "TOUCHPAD") == 0) mask = kMinus;
+            else if (std::strcmp(btn, "UP") == 0) mask = kUp;
+            else if (std::strcmp(btn, "DOWN") == 0) mask = kDown;
+            else if (std::strcmp(btn, "LEFT") == 0) mask = kLeft;
+            else if (std::strcmp(btn, "RIGHT") == 0) mask = kRight;
+            else if (std::strcmp(btn, "L") == 0 || std::strcmp(btn, "L1") == 0) mask = kL;
+            else if (std::strcmp(btn, "R") == 0 || std::strcmp(btn, "R1") == 0) mask = kR;
+            else if (std::strcmp(btn, "ZL") == 0 || std::strcmp(btn, "L2") == 0) mask = kZL;
+            else if (std::strcmp(btn, "ZR") == 0 || std::strcmp(btn, "R2") == 0) mask = kZR;
+            else if (std::strcmp(btn, "L3") == 0) mask = kStickL;
+            else if (std::strcmp(btn, "R3") == 0) mask = kStickR;
+            if (mask != 0) {
+                if (ms < 16) ms = 16;
+                if (ms > 5000) ms = 5000;
+                g_cmd_input_buttons = mask;
+                g_cmd_input_until_ns = now + uint64_t(ms) * 1000000ULL;
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "[bayo3-ps5] cmd_input: %s (%u ms)", btn, ms);
+                log_line(msg);
+            }
+        }
+    }
+    std::fclose(f);
+    (void)unlink(path);
+}
+
 void read_pad(PadState &p) {
     p = PadState{};
+    const uint64_t now = cmd_input_now_ns();
+    poll_cmd_input_file(now);
+    if (now < g_cmd_input_until_ns) {
+        p.buttons |= g_cmd_input_buttons;
+    }
+
     ensure_pad_open();
     if (g_pad_handle < 0) return;
 
@@ -741,20 +831,27 @@ static void *bayo3_ps5_boot_thread(void * /*arg*/) {
 }
 
 static void bayo3_ps5_sig_handler(int sig, siginfo_t *si, void *uctx) {
-    char buf[256];
+    if ((sig == SIGSEGV || sig == SIGBUS) && si && nx::plat::write_watch_fault(si->si_addr)) {
+        return;
+    }
+    char buf[512];
     uint64_t fault_addr = si ? reinterpret_cast<uint64_t>(si->si_addr) : 0ULL;
-    uint64_t rip = 0ULL;
+    uint64_t rip = 0ULL, rbp = 0ULL, rsp = 0ULL;
     if (uctx) {
         auto *uc = reinterpret_cast<ucontext_t *>(uctx);
         rip = static_cast<uint64_t>(uc->uc_mcontext.mc_rip);
+        rbp = static_cast<uint64_t>(uc->uc_mcontext.mc_rbp);
+        rsp = static_cast<uint64_t>(uc->uc_mcontext.mc_rsp);
     }
     int n = std::snprintf(
         buf, sizeof(buf),
-        "[bayo3-ps5] SIGNAL sig=%d fault=0x%016llx rip=0x%016llx (pie_off=0x%llx)\n",
+        "[bayo3-ps5] SIGNAL sig=%d fault=0x%016llx rip=0x%016llx (pie_off=0x%llx) rsp=0x%016llx rbp=0x%016llx\n",
         sig,
         static_cast<unsigned long long>(fault_addr),
         static_cast<unsigned long long>(rip),
-        static_cast<unsigned long long>(rip >= 0x400000ULL ? (rip - 0x400000ULL) : 0ULL)
+        static_cast<unsigned long long>(rip >= 0x400000ULL ? (rip - 0x400000ULL) : 0ULL),
+        static_cast<unsigned long long>(rsp),
+        static_cast<unsigned long long>(rbp)
     );
     if (n > 0) {
         sceKernelDebugOutText(0, buf);
@@ -762,13 +859,80 @@ static void bayo3_ps5_sig_handler(int sig, siginfo_t *si, void *uctx) {
             (void)write(nx::plat::g_boot_log_fd, buf, static_cast<size_t>(n));
         }
     }
+    /* Walk up to 8 frame-pointer callers */
+    uint64_t fp = rbp;
+    for (int depth = 0; depth < 8 && fp >= 0x10000ULL && (fp & 7ULL) == 0; ++depth) {
+        auto *frame = reinterpret_cast<const uint64_t *>(fp);
+        uint64_t next_fp = frame[0];
+        uint64_t ret_ip = frame[1];
+        int m = std::snprintf(
+            buf, sizeof(buf),
+            "[bayo3-ps5]   bt[%d] rip=0x%016llx (pie_off=0x%llx)\n",
+            depth,
+            static_cast<unsigned long long>(ret_ip),
+            static_cast<unsigned long long>(ret_ip >= 0x400000ULL ? (ret_ip - 0x400000ULL) : 0ULL)
+        );
+        if (m > 0) {
+            sceKernelDebugOutText(0, buf);
+            if (nx::plat::g_boot_log_fd >= 0) {
+                (void)write(nx::plat::g_boot_log_fd, buf, static_cast<size_t>(m));
+            }
+        }
+        if (next_fp <= fp || next_fp - fp > (16ULL << 20)) break;
+        fp = next_fp;
+    }
     _exit(128 + sig);
+}
+
+static void *bayo3_ps5_watchdog_thread(void * /*arg*/) {
+    scePthreadRename(pthread_self(), "bayo3_watchdog");
+    std::string exit_flag = std::string(port_ps5_data_root()) + "/exit.flag";
+    for (;;) {
+        sceKernelUsleep(250000);
+        struct stat st{};
+        if (stat(exit_flag.c_str(), &st) == 0) {
+            (void)unlink(exit_flag.c_str());
+            nx::plat::log_line("[bayo3-ps5] exit.flag detected -> clean LoadExec(exit)");
+            nx::plat::exit_process(0);
+        }
+    }
+    return nullptr;
 }
 
 int main(int /*argc*/, char ** /*argv*/) {
     port_ps5_init_platform();
     (void)sceSystemServiceHideSplashScreen();
-    nx::plat::log_line("[bayo3-ps5] main() entry — starting nx::boot() thread");
+
+    /* Enable PS5 UMA zero-copy compute host import (VK_EXT_external_memory_host, 16 KiB align) by default */
+    setenv("NX_HOST_IMPORT", "1", 0);
+
+    /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
+    std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
+    struct stat vst{};
+    const char *env_v = std::getenv("BAYO3_VERBOSE");
+    const bool verbose = (env_v && env_v[0] == '1') || (stat(flag_path.c_str(), &vst) == 0);
+    if (verbose) {
+        setenv("NX_LOG_STDERR", "1", 0);
+        std::string nx_log_path = std::string(port_ps5_data_root()) + "/logs/nx_run.log";
+        setenv("NX_LOG", nx_log_path.c_str(), 0);
+    }
+
+    /* Clear any stale exit.flag left behind by a previously crashed/exited run */
+    {
+        std::string stale_exit = std::string(port_ps5_data_root()) + "/exit.flag";
+        (void)unlink(stale_exit.c_str());
+    }
+
+    nx::plat::log_line("[bayo3-ps5] main() entry — starting watchdog + nx::boot() thread");
+    {
+        pthread_t wd_tid{};
+        pthread_attr_t wda;
+        pthread_attr_init(&wda);
+        pthread_attr_setstacksize(&wda, 256u << 10);
+        pthread_attr_setdetachstate(&wda, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&wd_tid, &wda, bayo3_ps5_watchdog_thread, nullptr);
+        pthread_attr_destroy(&wda);
+    }
     {
         struct sigaction sa{};
         sa.sa_sigaction = bayo3_ps5_sig_handler;
@@ -780,10 +944,7 @@ int main(int /*argc*/, char ** /*argv*/) {
     }
 
     /* Golden Rule §6: suppress synchronous PS5 stderr VFS stalls unless verbose.flag is present */
-    std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
-    struct stat st{};
-    const char *env_v = std::getenv("BAYO3_VERBOSE");
-    if (!(env_v && env_v[0] == '1') && stat(flag_path.c_str(), &st) != 0) {
+    if (!verbose) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);

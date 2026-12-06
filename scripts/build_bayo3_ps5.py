@@ -369,44 +369,136 @@ def generate_ninja_build(
     stage_src.mkdir(parents=True, exist_ok=True)
     opus_src = UPSTREAM_ROOT / "runtime/src/svc_opus.cpp"
     opus_text = opus_src.read_text(encoding="utf-8")
+    ps5_opus_externs = """#if defined(__PROSPERO__)
+extern "C" {
+int opus_decoder_get_size(int channels);
+int opus_decoder_init(void* st, int32_t Fs, int channels);
+int opus_decode(void* st, const unsigned char* data, int32_t len, int16_t* pcm, int frame_size, int decode_fec);
+int opus_packet_get_nb_samples(const unsigned char* packet, int32_t len, int32_t Fs);
+int opus_decoder_ctl(void* st, int request, ...);
+const char* opus_get_version_string(void);
+}
+#endif
+namespace nx {"""
     ps5_opus_branch = """#elif defined(__PROSPERO__)
         auto symbol = [&](const char* name) -> void* {
             if (std::strcmp(name, "opus_decoder_get_size") == 0)
-                return reinterpret_cast<void*>(+[](int) -> int { return 1024; });
+                return reinterpret_cast<void*>(&opus_decoder_get_size);
             if (std::strcmp(name, "opus_decoder_init") == 0)
-                return reinterpret_cast<void*>(+[](void*, int, int) -> int { return 0; });
+                return reinterpret_cast<void*>(&opus_decoder_init);
             if (std::strcmp(name, "opus_decode") == 0)
-                return reinterpret_cast<void*>(+[](void*, const uint8_t*, int, int16_t* pcm, int frame_size, int) -> int {
-                    if (pcm && frame_size > 0) std::memset(pcm, 0, size_t(frame_size) * 4);
-                    return frame_size > 0 ? frame_size : 0;
-                });
+                return reinterpret_cast<void*>(&opus_decode);
             if (std::strcmp(name, "opus_packet_get_nb_samples") == 0)
-                return reinterpret_cast<void*>(+[](const uint8_t*, int, int) -> int { return 960; });
-            if (std::strcmp(name, "opus_decoder_ctl") == 0) {
-                struct Shim { static int ctl(void*, int, ...) { return 0; } };
-                return reinterpret_cast<void*>(&Shim::ctl);
-            }
+                return reinterpret_cast<void*>(&opus_packet_get_nb_samples);
+            if (std::strcmp(name, "opus_decoder_ctl") == 0)
+                return reinterpret_cast<void*>(&opus_decoder_ctl);
             if (std::strcmp(name, "opus_get_version_string") == 0)
-                return reinterpret_cast<void*>(+[]() -> const char* { return "ps5-opus-shim"; });
+                return reinterpret_cast<void*>(&opus_get_version_string);
             return nullptr;
         };
 #elif defined(__linux__) || defined(__APPLE__)"""
     opus_marker = "#elif defined(__linux__) || defined(__APPLE__)\n        // The host's own libopus"
     staged_opus = stage_src / "svc_opus.cpp"
-    staged_opus.write_text(
-        opus_text.replace(
-            opus_marker,
-            ps5_opus_branch.replace(
-                "#elif defined(__linux__) || defined(__APPLE__)", opus_marker, 1
-            ),
-            1,
+    opus_patched = opus_text.replace("namespace nx {", ps5_opus_externs, 1).replace(
+        opus_marker,
+        ps5_opus_branch.replace(
+            "#elif defined(__linux__) || defined(__APPLE__)", opus_marker, 1
         ),
-        encoding="utf-8",
+        1,
     )
+    staged_opus.write_text(opus_patched, encoding="utf-8")
+
+    # Stage PS5 x86-64 System V cooperative fiber switcher into ps5_stage_src/hle_fiber.cpp (non-mutating)
+    fiber_src = UPSTREAM_ROOT / "runtime/src/hle_fiber.cpp"
+    fiber_text = fiber_src.read_text(encoding="utf-8")
+    ps5_fiber_define = """#if (defined(__APPLE__) || defined(__ANDROID__)) && defined(__aarch64__)
+#define NX_FIBER_OWN_SWITCH 1
+#elif defined(__PROSPERO__) && defined(__x86_64__)
+#define NX_FIBER_OWN_SWITCH 1
+#define NX_FIBER_PS5_X64 1
+#endif"""
+    ps5_fiber_asm = """#if defined(NX_FIBER_PS5_X64)
+namespace nx {
+struct HostCtx {
+    uint64_t rbx, rbp, r12, r13, r14, r15;
+    uint64_t rsp, rip;
+};
+static_assert(sizeof(HostCtx) == 64, "nx_host_switch x86-64 layout");
+} // namespace nx
+extern "C" void nx_host_switch(nx::HostCtx* from, nx::HostCtx* to);
+extern "C" void nx_host_bootstrap();
+extern "C" void nx_fiber_enter(void* context);
+__asm__(
+    ".text\\n"
+    ".p2align 4\\n"
+    ".globl nx_host_switch\\n"
+    "nx_host_switch:\\n"
+    "  movq %rbx,  0(%rdi)\\n"
+    "  movq %rbp,  8(%rdi)\\n"
+    "  movq %r12, 16(%rdi)\\n"
+    "  movq %r13, 24(%rdi)\\n"
+    "  movq %r14, 32(%rdi)\\n"
+    "  movq %r15, 40(%rdi)\\n"
+    "  leaq 8(%rsp), %rax\\n"
+    "  movq %rax, 48(%rdi)\\n"
+    "  movq (%rsp), %rax\\n"
+    "  movq %rax, 56(%rdi)\\n"
+    "  movq  0(%rsi), %rbx\\n"
+    "  movq  8(%rsi), %rbp\\n"
+    "  movq 16(%rsi), %r12\\n"
+    "  movq 24(%rsi), %r13\\n"
+    "  movq 32(%rsi), %r14\\n"
+    "  movq 40(%rsi), %r15\\n"
+    "  movq 48(%rsi), %rsp\\n"
+    "  jmp *56(%rsi)\\n"
+    ".globl nx_host_bootstrap\\n"
+    "nx_host_bootstrap:\\n"
+    "  andq $-16, %rsp\\n"
+    "  movq %r12, %rdi\\n"
+    "  call nx_fiber_enter\\n"
+    "  ud2\\n");
+#elif defined(NX_FIBER_OWN_SWITCH)"""
+    fiber_text = fiber_text.replace(
+        "#if (defined(__APPLE__) || defined(__ANDROID__)) && defined(__aarch64__)\n#define NX_FIBER_OWN_SWITCH 1\n#endif",
+        ps5_fiber_define,
+        1,
+    )
+    fiber_text = fiber_text.replace("#if defined(NX_FIBER_OWN_SWITCH)", ps5_fiber_asm, 1)
+    fiber_text = fiber_text.replace(
+        "    long page = sysconf(_SC_PAGESIZE);",
+        "#if defined(NX_FIBER_PS5_X64)\n"
+        "    fiber.allocation_size = kHostStackSize;\n"
+        "    if (posix_memalign(&fiber.allocation, 0x4000, kHostStackSize) != 0 || !fiber.allocation)\n"
+        "        fatal(\"Fiber: PS5 host stack alloc failed (%d)\", errno);\n"
+        "    auto* stack = static_cast<char*>(fiber.allocation);\n"
+        "    std::memset(&fiber.host, 0, sizeof(fiber.host));\n"
+        "    fiber.host.rsp = (reinterpret_cast<uint64_t>(stack) + kHostStackSize) & ~uint64_t(15);\n"
+        "    fiber.host.rip = reinterpret_cast<uint64_t>(&nx_host_bootstrap);\n"
+        "    fiber.host.r12 = reinterpret_cast<uint64_t>(&fiber);\n"
+        "#else\n"
+        "    long page = sysconf(_SC_PAGESIZE);",
+        1,
+    )
+    fiber_text = fiber_text.replace(
+        "    fiber.owner = std::this_thread::get_id();",
+        "#endif\n    fiber.owner = std::this_thread::get_id();",
+        1,
+    )
+    fiber_text = fiber_text.replace(
+        "munmap(fiber.allocation, fiber.allocation_size);",
+        "#if defined(NX_FIBER_PS5_X64)\n        free(fiber.allocation);\n#else\n        munmap(fiber.allocation, fiber.allocation_size);\n#endif",
+    )
+    staged_fiber = stage_src / "hle_fiber.cpp"
+    staged_fiber.write_text(fiber_text, encoding="utf-8")
 
     all_objs: list[Path] = []
     for rel in UPSTREAM_RUNTIME_SOURCES:
-        src = staged_opus if rel == "runtime/src/svc_opus.cpp" else (UPSTREAM_ROOT / rel)
+        if rel == "runtime/src/svc_opus.cpp":
+            src = staged_opus
+        elif rel == "runtime/src/hle_fiber.cpp":
+            src = staged_fiber
+        else:
+            src = UPSTREAM_ROOT / rel
         obj = obj_root / "rt" / (rel.replace("/", "_") + ".o")
         obj.parent.mkdir(parents=True, exist_ok=True)
         lines.append(f"build {_ninja_escape(obj)}: cxx_rt {_ninja_escape(src)}")
@@ -469,6 +561,7 @@ def link_and_sign_fself(sdk_root: Path, work_root: Path, objs: list[Path], out_d
         str(sdk_lib / "libc++abi.a"),
         str(kit / "lib" / "libclang_rt.builtins-x86_64.a"),
     ]
+    opus_objs = sorted(str(p) for p in (kit / "obj").glob("opus_*.o"))
 
     link_args = (
         [
@@ -490,6 +583,7 @@ def link_and_sign_fself(sdk_root: Path, work_root: Path, objs: list[Path], out_d
             "-o", str(elf),
             str(kit / "obj" / "app_crt.o"),
             *[str(o) for o in objs],
+            *opus_objs,
         ]
         + cpp_libs
         + stubs

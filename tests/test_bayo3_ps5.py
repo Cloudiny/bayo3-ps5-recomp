@@ -129,3 +129,30 @@ def test_ps5_cpp20_bridge_cross_compiles(tmp_path: Path) -> None:
     assert len(objs) == 4
     for obj in objs:
         assert obj.is_file() and obj.stat().st_size > 0
+
+
+def test_platform_ps5_memory_and_ipc_guards() -> None:
+    src = (PROJECT_ROOT / "ps5" / "platform_ps5.cpp").read_text(encoding="utf-8")
+    # Guest-VA guard in read_at prevents mspace host-heap corruption
+    assert "BAYO3_PS5_NX_BASE" in src and "BAYO3_PS5_THUNK_BASE" in src
+    # decommit -> commit must restore RW permissions and zero re-committed units
+    assert "g_decommitted_units" in src
+    # SIGSEGV/SIGBUS handler must delegate to write_watch_fault (page_watch + texture write_watch)
+    assert "write_watch_fault" in src
+    # Stale exit.flag cleanup on startup + atomic cmd_input.txt injection
+    assert "stale_exit" in src
+    assert "cmd_input.txt" in src
+
+
+def test_build_script_stages_real_libopus_and_ps5_fibers() -> None:
+    src = (PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py").read_text(encoding="utf-8")
+    assert "opus_decoder_get_size" in src
+    assert "opus_*.o" in src
+    assert "NX_FIBER_PS5_X64" in src
+    assert "nx_host_switch" in src
+
+
+def test_kraken_worker_script_present_and_parseable() -> None:
+    worker = PROJECT_ROOT / "scripts" / "bayo3_kraken_worker.py"
+    assert worker.is_file()
+    compile(worker.read_text(encoding="utf-8"), str(worker), "exec")
