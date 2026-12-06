@@ -903,9 +903,6 @@ int main(int /*argc*/, char ** /*argv*/) {
     port_ps5_init_platform();
     (void)sceSystemServiceHideSplashScreen();
 
-    /* Enable PS5 UMA zero-copy compute host import (VK_EXT_external_memory_host, 16 KiB align) by default */
-    setenv("NX_HOST_IMPORT", "1", 0);
-
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
     struct stat vst{};
