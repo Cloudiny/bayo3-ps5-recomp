@@ -18,8 +18,10 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <ps5platform/kernel.h>
 #include <ps5platform/klog.h>
@@ -120,28 +123,49 @@ size_t port_ps5_stack_cap_for_name(const char * /*name*/, size_t requested) {
     return requested;
 }
 
+static std::mutex g_backed_units_mtx;
+static std::unordered_set<uint64_t> g_backed_units;
+
 int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
     if (n == 0) return 0;
     const uint64_t unit = PORT_PS5_DIRECT_UNIT;
     uint64_t start = addr & ~(unit - 1ULL);
     uint64_t end = (addr + n + unit - 1ULL) & ~(unit - 1ULL);
-    size_t len = static_cast<size_t>(end - start);
     int prot = require_rw ? (0x01 | 0x02) : 0x01;
-    int64_t phys = 0;
     int64_t dmem_end = sceKernelGetDirectMemorySize();
-    if (sceKernelAllocateDirectMemory(0, dmem_end, len, unit, 3 /* SCE_KERNEL_WB_ONION */, &phys) != 0) {
-        return -1;
-    }
-    /* Golden Rule §2.1: zero in private kernel-chosen VA before mapping into shared guest VA */
-    void *tmp = nullptr;
-    if (sceKernelMapDirectMemory(&tmp, len, 0x01 | 0x02, 0, phys, unit) == 0 && tmp) {
-        std::memset(tmp, 0, len);
-        (void)sceKernelMunmap(tmp, len);
-    }
-    void *target = reinterpret_cast<void *>(start);
-    if (sceKernelMapDirectMemory(&target, len, prot, 0x10 /* SCE_KERNEL_MAP_FIXED */, phys, unit) != 0) {
-        (void)sceKernelReleaseDirectMemory(phys, len);
-        return -1;
+
+    std::lock_guard<std::mutex> lk(g_backed_units_mtx);
+    uint64_t cur = start;
+    while (cur < end) {
+        if (g_backed_units.find(cur) != g_backed_units.end()) {
+            cur += unit;
+            continue;
+        }
+        /* Coalesce contiguous unbacked 64 KiB units into a single DMEM allocation */
+        uint64_t run_end = cur + unit;
+        while (run_end < end && g_backed_units.find(run_end) == g_backed_units.end()) {
+            run_end += unit;
+        }
+        size_t len = static_cast<size_t>(run_end - cur);
+        int64_t phys = 0;
+        if (sceKernelAllocateDirectMemory(0, dmem_end, len, unit, 3 /* SCE_KERNEL_WB_ONION */, &phys) != 0) {
+            return -1;
+        }
+        /* Golden Rule §2.1: zero in private kernel-chosen VA before mapping into shared guest VA */
+        void *tmp = nullptr;
+        if (sceKernelMapDirectMemory(&tmp, len, 0x01 | 0x02, 0, phys, unit) == 0 && tmp) {
+            std::memset(tmp, 0, len);
+            (void)sceKernelMunmap(tmp, len);
+        }
+        void *target = reinterpret_cast<void *>(cur);
+        if (sceKernelMapDirectMemory(&target, len, prot, 0x10 /* SCE_KERNEL_MAP_FIXED */, phys, unit) != 0) {
+            (void)sceKernelReleaseDirectMemory(phys, len);
+            return -1;
+        }
+        for (uint64_t u = cur; u < run_end; u += unit) {
+            g_backed_units.insert(u);
+        }
+        cur = run_end;
     }
     return 0;
 }
@@ -506,10 +530,30 @@ bool make_dirs(const std::string &path) {
 
 /* ---- output & settings ---- */
 
+static int g_boot_log_fd = -1;
+
+static void boot_log_write(const char *line) {
+    if (!line || !*line) return;
+    port_ps5_klog(line);
+    if (g_boot_log_fd < 0) {
+        std::string dir = std::string(port_ps5_data_root()) + "/logs";
+        (void)mkdir(dir.c_str(), 0755);
+        std::string path = dir + "/bayo3_boot.log";
+        g_boot_log_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    if (g_boot_log_fd >= 0) {
+        size_t n = std::strlen(line);
+        (void)write(g_boot_log_fd, line, n);
+        if (n == 0 || line[n - 1] != '\n') {
+            (void)write(g_boot_log_fd, "\n", 1);
+        }
+    }
+}
+
 void log_line(const char *line) {
     if (!line || !*line) return;
     if (!is_verbose_logging_enabled()) return;
-    port_ps5_klog(line);
+    boot_log_write(line);
 }
 
 std::string data_root() {
@@ -690,13 +734,50 @@ void boot();
 
 static void *bayo3_ps5_boot_thread(void * /*arg*/) {
     scePthreadRename(pthread_self(), "bayo3_main");
+    nx::plat::log_line("[bayo3-ps5] bayo3_ps5_boot_thread entered -> calling nx::boot()");
     nx::boot();
+    nx::plat::log_line("[bayo3-ps5] nx::boot() returned cleanly");
     return nullptr;
+}
+
+static void bayo3_ps5_sig_handler(int sig, siginfo_t *si, void *uctx) {
+    char buf[256];
+    uint64_t fault_addr = si ? reinterpret_cast<uint64_t>(si->si_addr) : 0ULL;
+    uint64_t rip = 0ULL;
+    if (uctx) {
+        auto *uc = reinterpret_cast<ucontext_t *>(uctx);
+        rip = static_cast<uint64_t>(uc->uc_mcontext.mc_rip);
+    }
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "[bayo3-ps5] SIGNAL sig=%d fault=0x%016llx rip=0x%016llx (pie_off=0x%llx)\n",
+        sig,
+        static_cast<unsigned long long>(fault_addr),
+        static_cast<unsigned long long>(rip),
+        static_cast<unsigned long long>(rip >= 0x400000ULL ? (rip - 0x400000ULL) : 0ULL)
+    );
+    if (n > 0) {
+        sceKernelDebugOutText(0, buf);
+        if (nx::plat::g_boot_log_fd >= 0) {
+            (void)write(nx::plat::g_boot_log_fd, buf, static_cast<size_t>(n));
+        }
+    }
+    _exit(128 + sig);
 }
 
 int main(int /*argc*/, char ** /*argv*/) {
     port_ps5_init_platform();
     (void)sceSystemServiceHideSplashScreen();
+    nx::plat::log_line("[bayo3-ps5] main() entry — starting nx::boot() thread");
+    {
+        struct sigaction sa{};
+        sa.sa_sigaction = bayo3_ps5_sig_handler;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGBUS, &sa, nullptr);
+        sigaction(SIGABRT, &sa, nullptr);
+        sigaction(SIGILL, &sa, nullptr);
+    }
 
     /* Golden Rule §6: suppress synchronous PS5 stderr VFS stalls unless verbose.flag is present */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
@@ -714,11 +795,19 @@ int main(int /*argc*/, char ** /*argv*/) {
     pthread_t boot_tid{};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8u << 20);
-    if (pthread_create(&boot_tid, &attr, bayo3_ps5_boot_thread, nullptr) == 0) {
+    pthread_attr_setstacksize(&attr, PORT_PS5_GUEST_STACK_B);
+    int prc = pthread_create(&boot_tid, &attr, bayo3_ps5_boot_thread, nullptr);
+    if (prc != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "[bayo3-ps5] pthread_create(4MiB) failed rc=%d -> running nx::boot() inline", prc);
+        nx::plat::log_line(msg);
+        nx::boot();
+    } else {
+        nx::plat::log_line("[bayo3-ps5] pthread_create OK -> joining boot_tid");
         pthread_join(boot_tid, nullptr);
     }
     pthread_attr_destroy(&attr);
+    nx::plat::log_line("[bayo3-ps5] main() exiting with code 0");
     nx::plat::exit_process(0);
 }
 #endif
