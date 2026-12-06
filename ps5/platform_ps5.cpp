@@ -34,10 +34,118 @@
 #include <unordered_map>
 
 #include <ps5platform/kernel.h>
+#include <ps5platform/klog.h>
 
 #include "bayo3_ps5_va.h"
 #include "port_plat_ps5.h"
 #include "platform.h"
+
+extern "C" {
+/* Minimal POSIX shims absent from PS5 libSceLibcInternal.so */
+time_t timegm(struct tm *tm) {
+    if (!tm) return static_cast<time_t>(-1);
+    int64_t y = static_cast<int64_t>(tm->tm_year) + 1900;
+    int64_t m = static_cast<int64_t>(tm->tm_mon) + 1;
+    int64_t d = static_cast<int64_t>(tm->tm_mday);
+    y -= (m <= 2) ? 1 : 0;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return static_cast<time_t>(days * 86400 + tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec);
+}
+
+FILE *tmpfile(void) {
+    static std::atomic<uint64_t> seq{0};
+    char dir[256];
+    char path[320];
+    std::snprintf(dir, sizeof(dir), "%s/tmp", port_ps5_data_root());
+    (void)mkdir(dir, 0755);
+    std::snprintf(path, sizeof(path), "%s/bayo3_%llu.tmp", dir,
+                  static_cast<unsigned long long>(seq.fetch_add(1, std::memory_order_relaxed)));
+    FILE *f = std::fopen(path, "w+b");
+    if (f) (void)unlink(path);
+    return f;
+}
+
+/* Standalone PS5 platform helpers (replaces SwitchRecomp-specific port_platform_ps5.c) */
+static char g_ps5_data_root[256] = {0};
+
+const char *port_ps5_data_root(void) {
+    if (g_ps5_data_root[0]) return g_ps5_data_root;
+    FILE *mf = std::fopen(PORT_PS5_DATA_MARKER, "rb");
+    if (mf) {
+        if (std::fgets(g_ps5_data_root, sizeof(g_ps5_data_root), mf)) {
+            size_t n = std::strlen(g_ps5_data_root);
+            while (n > 0 && (g_ps5_data_root[n - 1] == '\n' || g_ps5_data_root[n - 1] == '\r'))
+                g_ps5_data_root[--n] = '\0';
+        }
+        std::fclose(mf);
+        if (g_ps5_data_root[0]) return g_ps5_data_root;
+    }
+    if (const char *env = std::getenv("BAYO3_PS5_DATA_ROOT")) {
+        if (*env) {
+            std::snprintf(g_ps5_data_root, sizeof(g_ps5_data_root), "%s", env);
+            return g_ps5_data_root;
+        }
+    }
+    static const char *const kDrives[] = {"/mnt/ext1", "/mnt/ext0", "/mnt/usb0", "/data"};
+    for (const char *drv : kDrives) {
+        char cand[256];
+        std::snprintf(cand, sizeof(cand), "%s/%s", drv, PORT_DATA_SLUG);
+        struct stat st{};
+        if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+            std::snprintf(g_ps5_data_root, sizeof(g_ps5_data_root), "%s", cand);
+            return g_ps5_data_root;
+        }
+    }
+    std::snprintf(g_ps5_data_root, sizeof(g_ps5_data_root), "%s", PORT_PS5_DATA_ROOT);
+    return g_ps5_data_root;
+}
+
+void port_ps5_init_platform(void) {
+    (void)port_ps5_data_root();
+}
+
+void port_ps5_klog(const char *msg) {
+    if (msg && *msg) {
+        sceKernelDebugOutText(0, msg);
+    }
+}
+
+size_t port_ps5_stack_cap_for_name(const char * /*name*/, size_t requested) {
+    if (requested < PORT_PS5_MIN_STACK_B) return PORT_PS5_MIN_STACK_B;
+    if (requested > (8u << 20)) return (8u << 20);
+    return requested;
+}
+
+int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
+    if (n == 0) return 0;
+    const uint64_t unit = PORT_PS5_DIRECT_UNIT;
+    uint64_t start = addr & ~(unit - 1ULL);
+    uint64_t end = (addr + n + unit - 1ULL) & ~(unit - 1ULL);
+    size_t len = static_cast<size_t>(end - start);
+    int prot = require_rw ? (0x01 | 0x02) : 0x01;
+    int64_t phys = 0;
+    int64_t dmem_end = sceKernelGetDirectMemorySize();
+    if (sceKernelAllocateDirectMemory(0, dmem_end, len, unit, 3 /* SCE_KERNEL_WB_ONION */, &phys) != 0) {
+        return -1;
+    }
+    /* Golden Rule §2.1: zero in private kernel-chosen VA before mapping into shared guest VA */
+    void *tmp = nullptr;
+    if (sceKernelMapDirectMemory(&tmp, len, 0x01 | 0x02, 0, phys, unit) == 0 && tmp) {
+        std::memset(tmp, 0, len);
+        (void)sceKernelMunmap(tmp, len);
+    }
+    void *target = reinterpret_cast<void *>(start);
+    if (sceKernelMapDirectMemory(&target, len, prot, 0x10 /* SCE_KERNEL_MAP_FIXED */, phys, unit) != 0) {
+        (void)sceKernelReleaseDirectMemory(phys, len);
+        return -1;
+    }
+    return 0;
+}
+}
 
 extern "C" {
 int32_t sceSystemServiceLoadExec(const char *path, const char *const *argv);
@@ -227,9 +335,6 @@ void *thread_trampoline(void *p) {
     return nullptr;
 }
 
-std::atomic<int> g_model_lod{0};
-std::atomic<int> g_film_grain_off{0};
-std::mutex g_page_watch_mtx;
 int g_dummy_window_token = 1;
 
 }  // namespace
@@ -511,69 +616,10 @@ void read_pad(PadState &p) {
     p.ry = -axis(d.ry);
 }
 
-size_t touch_sprites(OverlaySprite * /*out*/, size_t /*max*/) {
-    return 0;
-}
-
-void perf_hint_thread() {}
-void perf_hint_frame(int64_t /*ns*/) {}
-void gpu_turbo() {}
-void frame_thread_tick(int /*role*/) {}
-void frame_presented() {}
-void request_performance_profile() {}
-
-/* ---- write_watch / page_watch / late_guard (16 KiB PS5 hardware pages) ---- */
-
-bool write_watch_add(uint64_t /*addr*/, uint64_t /*size*/) { return false; }
-void write_watch_remove(uint64_t /*addr*/) {}
-bool write_watch_take(uint64_t /*addr*/, uint64_t *lo, uint64_t *hi) {
-    if (lo) *lo = 0;
-    if (hi) *hi = UINT64_MAX;
-    return true;
-}
-bool write_watch_fault(void * /*at*/) { return false; }
-
-bool page_watch_on() { return false; }
-uint64_t page_watch_protect(uint64_t /*addr*/, uint64_t /*size*/) { return 0; }
-bool page_watch_written(uint64_t /*addr*/, uint64_t /*size*/, uint64_t /*stamp*/) { return true; }
-void page_watch_lock() { g_page_watch_mtx.lock(); }
-void page_watch_unlock() { g_page_watch_mtx.unlock(); }
-void page_watch_forget_locked(uint64_t /*addr*/, uint64_t /*size*/) {}
-void page_watch_host_write(const void * /*p*/, uint64_t /*size*/) {}
-PageWatchStats page_watch_stats() { return {}; }
-bool page_watch_fault(uint64_t /*page*/) { return false; }
-long page_watch_win_handler(void * /*exception_pointers*/) { return 0; }
-
-bool late_guard_on() { return false; }
-uint64_t late_guard_add(uint64_t /*addr*/, uint64_t /*size*/) { return 0; }
-uint32_t late_guard_open(LateGuardEvent * /*out*/, uint32_t /*room*/) { return 0; }
-bool late_guard_fault(void * /*at*/, bool /*write*/, uint64_t /*pc*/) { return false; }
-WriteWatchSnapshot write_watch_snapshot() { return {}; }
-
 bool headless() {
     const char *e = std::getenv("NX_HEADLESS");
     return e && e[0] == '1';
 }
-
-int model_lod() { return g_model_lod.load(std::memory_order_relaxed); }
-void set_model_lod(int v) { g_model_lod.store(v ? 1 : 0, std::memory_order_relaxed); }
-int film_grain_off() { return g_film_grain_off.load(std::memory_order_relaxed); }
-void set_film_grain_off(int v) { g_film_grain_off.store(v ? 1 : 0, std::memory_order_relaxed); }
-
-void start_code_preload() {}
-
-void lower_thread_priority() {
-    /* Golden Rule §3: prio 735 strictly reserved for background/I/O threads */
-    (void)scePthreadSetprio(pthread_self(), 735);
-}
-
-void thread_counters(uint64_t &cpu_ns, long faults[2], long switches[2]) {
-    cpu_ns = 0;
-    faults[0] = faults[1] = 0;
-    switches[0] = switches[1] = 0;
-}
-
-void input_script(PadState & /*p*/) {}
 
 /* ---- audio: 48 kHz s16 stereo over libSceAudioOut ---- */
 
@@ -636,3 +682,43 @@ void audio_pause(bool paused) {
 }
 
 }  // namespace nx::plat
+
+#ifdef BAYO3_PS5_FULL_MAIN
+namespace nx {
+void boot();
+}
+
+static void *bayo3_ps5_boot_thread(void * /*arg*/) {
+    scePthreadRename(pthread_self(), "bayo3_main");
+    nx::boot();
+    return nullptr;
+}
+
+int main(int /*argc*/, char ** /*argv*/) {
+    port_ps5_init_platform();
+    (void)sceSystemServiceHideSplashScreen();
+
+    /* Golden Rule §6: suppress synchronous PS5 stderr VFS stalls unless verbose.flag is present */
+    std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
+    struct stat st{};
+    const char *env_v = std::getenv("BAYO3_VERBOSE");
+    if (!(env_v && env_v[0] == '1') && stat(flag_path.c_str(), &st) != 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+    }
+
+    pthread_t boot_tid{};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    if (pthread_create(&boot_tid, &attr, bayo3_ps5_boot_thread, nullptr) == 0) {
+        pthread_join(boot_tid, nullptr);
+    }
+    pthread_attr_destroy(&attr);
+    nx::plat::exit_process(0);
+}
+#endif
