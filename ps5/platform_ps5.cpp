@@ -919,6 +919,10 @@ int main(int /*argc*/, char ** /*argv*/) {
     port_ps5_init_platform();
     (void)sceSystemServiceHideSplashScreen();
 
+    /* Golden Rule §16.4: disable multi-threaded background RADV pipeline prewarm workers on PS5 */
+    setenv("NX_PIPE_PREWARM", "0", 0);
+    setenv("NX_PIPE_THREADS", "0", 0);
+
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
     struct stat vst{};
