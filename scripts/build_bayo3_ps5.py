@@ -146,6 +146,7 @@ PS5_CPP_SOURCES: tuple[str, ...] = (
     "ps5/vk_wsi_ps5.cpp",
     "ps5/memguard_ps5.cpp",
     "ps5/movie_ps5.cpp",
+    "ps5/hud_menu_ps5.cpp",
 )
 
 PS5_C_SOURCES: tuple[str, ...] = (
@@ -221,6 +222,7 @@ def build_cxx_flags(
         "-I", str(PROJECT_ROOT / "ps5" / "include"),
         "-I", str(UPSTREAM_ROOT / "runtime" / "include"),
         "-I", str(UPSTREAM_ROOT / "runtime" / "src"),
+        "-I", str(UPSTREAM_ROOT / "runtime" / "src" / "nvn"),
         "-I", str(UPSTREAM_ROOT / "games" / "bayonetta3"),
         "-D__PROSPERO__",
         "-DNX_BAYONETTA3=1",
@@ -491,12 +493,50 @@ __asm__(
     staged_fiber = stage_src / "hle_fiber.cpp"
     staged_fiber.write_text(fiber_text, encoding="utf-8")
 
+    # Stage PS5-optimized nvn_copy_behind.h (read snapshot from cached guest RAM s.from instead of GPU ring s.to!)
+    # and nvn_vk.cpp (position HUD top-left when menu is closed, centered when menu is open) without mutating upstream.
+    stage_nvn = stage_src / "nvn"
+    stage_nvn.mkdir(parents=True, exist_ok=True)
+    cb_hdr = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_copy_behind.h").read_text(encoding="utf-8")
+    cb_hdr_patched = cb_hdr.replace(
+        "if (s.snapshot) std::memcpy(s.snapshot, s.to, size_t(s.bytes));",
+        "if (s.snapshot) std::memcpy(s.snapshot, s.from, size_t(s.bytes));",
+        1,
+    )
+    (stage_nvn / "nvn_copy_behind.h").write_text(cb_hdr_patched, encoding="utf-8")
+
+    staged_nvn_map: dict[str, Path] = {}
+    for cb_user in (
+        "runtime/src/nvn/nvn_dedup.cpp",
+        "runtime/src/nvn/nvn_draw_state.cpp",
+        "runtime/src/nvn/nvn_frames.cpp",
+        "runtime/src/nvn/nvn_replay.cpp",
+        "runtime/src/nvn/nvn_upload.cpp",
+        "runtime/src/nvn/nvn_written.cpp",
+    ):
+        dst = stage_nvn / Path(cb_user).name
+        dst.write_bytes((UPSTREAM_ROOT / cb_user).read_bytes())
+        staged_nvn_map[cb_user] = dst
+
+    nvn_vk_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_vk.cpp").read_text(encoding="utf-8")
+    nvn_vk_patched = nvn_vk_src.replace(
+        "    const int32_t x = (int32_t(g_sc_extent.width) - bw) / 2, y = (int32_t(g_sc_extent.height) - bh) / 2;",
+        "    const int32_t x = plat::settings_panel_open() ? (int32_t(g_sc_extent.width) - bw) / 2 : 28;\n"
+        "    const int32_t y = plat::settings_panel_open() ? (int32_t(g_sc_extent.height) - bh) / 2 : 24;",
+        1,
+    )
+    staged_nvn_vk = stage_nvn / "nvn_vk.cpp"
+    staged_nvn_vk.write_text(nvn_vk_patched, encoding="utf-8")
+    staged_nvn_map["runtime/src/nvn/nvn_vk.cpp"] = staged_nvn_vk
+
     all_objs: list[Path] = []
     for rel in UPSTREAM_RUNTIME_SOURCES:
         if rel == "runtime/src/svc_opus.cpp":
             src = staged_opus
         elif rel == "runtime/src/hle_fiber.cpp":
             src = staged_fiber
+        elif rel in staged_nvn_map:
+            src = staged_nvn_map[rel]
         else:
             src = UPSTREAM_ROOT / rel
         obj = obj_root / "rt" / (rel.replace("/", "_") + ".o")

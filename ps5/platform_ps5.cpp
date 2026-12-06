@@ -200,6 +200,7 @@ int32_t sceAudioOutOutput(int32_t handle, const void *ptr);
 int32_t sceAudioOutClose(int32_t handle);
 
 /* libSceUserService / libScePad */
+int32_t sceUserServiceInitialize(const void *params);
 int32_t sceUserServiceGetInitialUser(int32_t *user_id);
 int32_t scePadInit(void);
 int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *param);
@@ -211,6 +212,12 @@ namespace nx::plat {
 /* Implemented in ps5/vk_wsi_ps5.cpp */
 void ps5_wsi_get_extent(uint32_t &w, uint32_t &h);
 uint32_t ps5_wsi_get_refresh_hz();
+
+/* Implemented in ps5/hud_menu_ps5.cpp */
+extern std::atomic<int> g_ps5_audio_volume_pct;
+extern std::atomic<bool> g_ps5_swap_confirm;
+extern std::atomic<float> g_ps5_render_scale;
+bool ps5_hud_process_pad(uint32_t buttons);
 
 namespace {
 
@@ -280,31 +287,38 @@ void load_ini_locked() {
     }
 }
 
-/* Minimal ScePadData binary layout matching PS5 ABI (Golden Rule §13.B.9) */
+/* Exact PS5 ScePadData binary layout (Golden Rule §13.B.9, verified against PS5 ABI) */
 struct alignas(8) Ps5PadData {
     uint32_t buttons;
     uint8_t lx, ly, rx, ry;
     uint8_t l2, r2;
-    uint8_t pad_a[0x5E];
-    uint8_t connected;
-    uint8_t pad_b[0x03];
-    uint32_t connected_count;
-    uint8_t pad_c[0x40];
+    uint8_t pad0[2];
+    float orientation[4];       /* 0x0C */
+    float acceleration[3];      /* 0x1C */
+    float angular_velocity[3];  /* 0x28 */
+    uint8_t touch_data[24];     /* 0x34 */
+    uint8_t connected;          /* 0x4C */
+    uint8_t reserved[64];
 };
-static_assert(offsetof(Ps5PadData, connected_count) == 0x6C || offsetof(Ps5PadData, connected) == 0x68,
-              "PS5 ScePadData layout check");
+static_assert(offsetof(Ps5PadData, orientation) == 0x0C, "ScePadData.orientation must sit at 0x0C");
+static_assert(offsetof(Ps5PadData, touch_data) == 0x34, "ScePadData.touch_data must sit at 0x34");
+static_assert(offsetof(Ps5PadData, connected) == 0x4C, "ScePadData.connected must sit at 0x4C");
 
 std::mutex g_pad_init_lock;
 int32_t g_pad_handle = -1;
-bool g_pad_init_tried = false;
+bool g_pad_services_inited = false;
 
 void ensure_pad_open() {
+    if (g_pad_handle >= 0) return;
     std::lock_guard<std::mutex> lk(g_pad_init_lock);
-    if (g_pad_init_tried) return;
-    g_pad_init_tried = true;
-    scePadInit();
-    int32_t uid = 0xFF;
-    if (sceUserServiceGetInitialUser(&uid) < 0) {
+    if (g_pad_handle >= 0) return;
+    if (!g_pad_services_inited) {
+        (void)sceUserServiceInitialize(nullptr);
+        (void)scePadInit();
+        g_pad_services_inited = true;
+    }
+    int32_t uid = -1;
+    if (sceUserServiceGetInitialUser(&uid) < 0 || uid < 0) {
         uid = 0xFF;
     }
     g_pad_handle = scePadOpen(uid, 0, 0, nullptr);
@@ -334,10 +348,17 @@ void *audio_drain_thread(void * /*arg*/) {
             uint32_t wr = g_audio_wr.load(std::memory_order_acquire);
             uint32_t avail = wr - rd;
             uint32_t take = std::min(avail, kAudioGrainFrames);
+            const int vol = g_ps5_audio_volume_pct.load(std::memory_order_relaxed);
             for (uint32_t i = 0; i < take; ++i) {
                 uint32_t idx = (rd + i) & (kAudioRingFrames - 1u);
-                grain[i * 2u + 0u] = g_audio_ring[idx * 2u + 0u];
-                grain[i * 2u + 1u] = g_audio_ring[idx * 2u + 1u];
+                int32_t l = g_audio_ring[idx * 2u + 0u];
+                int32_t r = g_audio_ring[idx * 2u + 1u];
+                if (vol != 100) {
+                    l = (l * vol) / 100;
+                    r = (r * vol) / 100;
+                }
+                grain[i * 2u + 0u] = static_cast<int16_t>(l);
+                grain[i * 2u + 1u] = static_cast<int16_t>(r);
             }
             if (take < kAudioGrainFrames) {
                 std::memset(&grain[take * 2u], 0, (kAudioGrainFrames - take) * 2u * sizeof(int16_t));
@@ -652,22 +673,12 @@ uint32_t screen_refresh_hz() {
     return ps5_wsi_get_refresh_hz();
 }
 
-const uint8_t *settings_panel(uint32_t /*target_h*/, uint32_t &w, uint32_t &h, uint64_t &version) {
-    w = 0;
-    h = 0;
-    version = 0;
-    return nullptr;
-}
-
-bool settings_panel_open() {
-    return false;
-}
-
 float default_render_scale() {
-    return 1.0f;
+    return g_ps5_render_scale.load(std::memory_order_relaxed);
 }
 
 static uint64_t g_cmd_input_buttons = 0;
+static uint32_t g_cmd_input_ps5_raw = 0;
 static uint64_t g_cmd_input_until_ns = 0;
 static uint64_t g_cmd_input_last_poll_ns = 0;
 
@@ -690,26 +701,29 @@ static void poll_cmd_input_file(uint64_t now) {
         unsigned ms = 200;
         if (std::sscanf(line, "%63s %u", btn, &ms) >= 1) {
             uint64_t mask = 0;
-            if (std::strcmp(btn, "CIRCLE") == 0 || std::strcmp(btn, "A") == 0) mask = kA;
-            else if (std::strcmp(btn, "CROSS") == 0 || std::strcmp(btn, "B") == 0) mask = kB;
-            else if (std::strcmp(btn, "TRIANGLE") == 0 || std::strcmp(btn, "X") == 0) mask = kX;
-            else if (std::strcmp(btn, "SQUARE") == 0 || std::strcmp(btn, "Y") == 0) mask = kY;
-            else if (std::strcmp(btn, "PLUS") == 0 || std::strcmp(btn, "OPTIONS") == 0 || std::strcmp(btn, "START") == 0) mask = kPlus;
-            else if (std::strcmp(btn, "MINUS") == 0 || std::strcmp(btn, "TOUCHPAD") == 0) mask = kMinus;
-            else if (std::strcmp(btn, "UP") == 0) mask = kUp;
-            else if (std::strcmp(btn, "DOWN") == 0) mask = kDown;
-            else if (std::strcmp(btn, "LEFT") == 0) mask = kLeft;
-            else if (std::strcmp(btn, "RIGHT") == 0) mask = kRight;
-            else if (std::strcmp(btn, "L") == 0 || std::strcmp(btn, "L1") == 0) mask = kL;
-            else if (std::strcmp(btn, "R") == 0 || std::strcmp(btn, "R1") == 0) mask = kR;
-            else if (std::strcmp(btn, "ZL") == 0 || std::strcmp(btn, "L2") == 0) mask = kZL;
-            else if (std::strcmp(btn, "ZR") == 0 || std::strcmp(btn, "R2") == 0) mask = kZR;
-            else if (std::strcmp(btn, "L3") == 0) mask = kStickL;
-            else if (std::strcmp(btn, "R3") == 0) mask = kStickR;
-            if (mask != 0) {
+            uint32_t ps5_raw = 0;
+            if (std::strcmp(btn, "MENU") == 0) { ps5_raw = 0x00000006u; /* L3+R3 */ }
+            else if (std::strcmp(btn, "CIRCLE") == 0 || std::strcmp(btn, "A") == 0) { mask = kA; ps5_raw = 0x00002000u; }
+            else if (std::strcmp(btn, "CROSS") == 0 || std::strcmp(btn, "B") == 0) { mask = kB; ps5_raw = 0x00004000u; }
+            else if (std::strcmp(btn, "TRIANGLE") == 0 || std::strcmp(btn, "X") == 0) { mask = kX; ps5_raw = 0x00001000u; }
+            else if (std::strcmp(btn, "SQUARE") == 0 || std::strcmp(btn, "Y") == 0) { mask = kY; ps5_raw = 0x00008000u; }
+            else if (std::strcmp(btn, "PLUS") == 0 || std::strcmp(btn, "OPTIONS") == 0 || std::strcmp(btn, "START") == 0) { mask = kPlus; ps5_raw = 0x00000008u; }
+            else if (std::strcmp(btn, "MINUS") == 0 || std::strcmp(btn, "TOUCHPAD") == 0) { mask = kMinus; ps5_raw = 0x00100000u; }
+            else if (std::strcmp(btn, "UP") == 0) { mask = kUp; ps5_raw = 0x00000010u; }
+            else if (std::strcmp(btn, "DOWN") == 0) { mask = kDown; ps5_raw = 0x00000040u; }
+            else if (std::strcmp(btn, "LEFT") == 0) { mask = kLeft; ps5_raw = 0x00000080u; }
+            else if (std::strcmp(btn, "RIGHT") == 0) { mask = kRight; ps5_raw = 0x00000020u; }
+            else if (std::strcmp(btn, "L") == 0 || std::strcmp(btn, "L1") == 0) { mask = kL; ps5_raw = 0x00000400u; }
+            else if (std::strcmp(btn, "R") == 0 || std::strcmp(btn, "R1") == 0) { mask = kR; ps5_raw = 0x00000800u; }
+            else if (std::strcmp(btn, "ZL") == 0 || std::strcmp(btn, "L2") == 0) { mask = kZL; ps5_raw = 0x00000100u; }
+            else if (std::strcmp(btn, "ZR") == 0 || std::strcmp(btn, "R2") == 0) { mask = kZR; ps5_raw = 0x00000200u; }
+            else if (std::strcmp(btn, "L3") == 0) { mask = kStickL; ps5_raw = 0x00000002u; }
+            else if (std::strcmp(btn, "R3") == 0) { mask = kStickR; ps5_raw = 0x00000004u; }
+            if (mask != 0 || ps5_raw != 0) {
                 if (ms < 16) ms = 16;
                 if (ms > 5000) ms = 5000;
                 g_cmd_input_buttons = mask;
+                g_cmd_input_ps5_raw = ps5_raw;
                 g_cmd_input_until_ns = now + uint64_t(ms) * 1000000ULL;
                 char msg[128];
                 std::snprintf(msg, sizeof(msg), "[bayo3-ps5] cmd_input: %s (%u ms)", btn, ms);
@@ -725,22 +739,37 @@ void read_pad(PadState &p) {
     p = PadState{};
     const uint64_t now = cmd_input_now_ns();
     poll_cmd_input_file(now);
+
+    uint32_t raw_ps5 = 0;
+    uint64_t inj_nx = 0;
     if (now < g_cmd_input_until_ns) {
-        p.buttons |= g_cmd_input_buttons;
+        raw_ps5 |= g_cmd_input_ps5_raw;
+        inj_nx |= g_cmd_input_buttons;
     }
 
     ensure_pad_open();
-    if (g_pad_handle < 0) return;
-
     Ps5PadData d{};
-    if (scePadReadState(g_pad_handle, &d) < 0 || !d.connected) {
+    bool pad_ok = false;
+    if (g_pad_handle >= 0 && scePadReadState(g_pad_handle, &d) >= 0 && d.connected) {
+        pad_ok = true;
+        raw_ps5 |= d.buttons;
+    }
+
+    /* Route PS5 HUD / Essential Menu combo & navigation first; consume input when menu is open */
+    if (ps5_hud_process_pad(raw_ps5)) {
+        return;
+    }
+
+    p.buttons |= inj_nx;
+    if (!pad_ok) {
         return;
     }
 
     const uint32_t b = d.buttons;
-    /* PS5 DualSense -> Switch Npad mapping (O=A right, X=B bottom, Triangle=X top, Square=Y left) */
-    if (b & 0x00002000u) p.buttons |= kA;       /* Circle */
-    if (b & 0x00004000u) p.buttons |= kB;       /* Cross */
+    const bool swap_confirm = g_ps5_swap_confirm.load(std::memory_order_relaxed);
+    /* PS5 DualSense -> Switch Npad mapping (default: Circle=A, Cross=B; swap_confirm: Cross=A, Circle=B) */
+    if (b & 0x00002000u) p.buttons |= swap_confirm ? kB : kA;  /* Circle */
+    if (b & 0x00004000u) p.buttons |= swap_confirm ? kA : kB;  /* Cross */
     if (b & 0x00001000u) p.buttons |= kX;       /* Triangle */
     if (b & 0x00008000u) p.buttons |= kY;       /* Square */
     if (b & 0x00000002u) p.buttons |= kStickL;  /* L3 */
