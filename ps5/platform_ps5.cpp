@@ -518,11 +518,19 @@ int fseek64(FILE *f, int64_t off, int origin) {
     return fseeko(f, static_cast<off_t>(off), origin);
 }
 
+static bool is_bayo3_guest_va(uint64_t addr) {
+    return (addr >= BAYO3_PS5_NX_BASE && addr < BAYO3_PS5_NX_BASE + BAYO3_PS5_MODULE_SIZE) ||
+           (addr >= BAYO3_PS5_HEAP_BASE && addr < BAYO3_PS5_HEAP_BASE + BAYO3_PS5_HEAP_SIZE) ||
+           (addr >= BAYO3_PS5_ALIAS_BASE && addr < BAYO3_PS5_ALIAS_BASE + BAYO3_PS5_ALIAS_SIZE) ||
+           (addr >= BAYO3_PS5_STACK_BASE && addr < BAYO3_PS5_STACK_BASE + BAYO3_PS5_STACK_SIZE) ||
+           (addr >= BAYO3_PS5_KERNEL_BASE && addr < BAYO3_PS5_KERNEL_BASE + BAYO3_PS5_KERNEL_SIZE);
+}
+
 uint64_t read_at(FILE *f, int64_t off, void *buf, uint64_t size) {
     if (!f || !buf || size == 0) return 0;
-    /* Golden Rule §6: back lazy guest VA pages before pread(), NEVER host heap/stack pointers! */
+    /* Golden Rule §6: back lazy guest VA pages before pread(), NEVER host mspace/stack in unreserved holes! */
     const uint64_t addr = reinterpret_cast<uint64_t>(buf);
-    if (addr >= BAYO3_PS5_NX_BASE && addr < BAYO3_PS5_THUNK_BASE) {
+    if (is_bayo3_guest_va(addr)) {
         (void)port_ps5_mem_back_range(addr, size, 1);
     }
     int fd = fileno(f);

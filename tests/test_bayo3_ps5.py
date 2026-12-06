@@ -133,8 +133,8 @@ def test_ps5_cpp20_bridge_cross_compiles(tmp_path: Path) -> None:
 
 def test_platform_ps5_memory_and_ipc_guards() -> None:
     src = (PROJECT_ROOT / "ps5" / "platform_ps5.cpp").read_text(encoding="utf-8")
-    # Guest-VA guard in read_at prevents mspace host-heap corruption
-    assert "BAYO3_PS5_NX_BASE" in src and "BAYO3_PS5_THUNK_BASE" in src
+    # Exact 5-region guest-VA guard in read_at prevents mspace host-heap corruption in unreserved VA holes
+    assert "is_bayo3_guest_va" in src and "BAYO3_PS5_NX_BASE" in src
     # decommit -> commit must restore RW permissions and zero re-committed units
     assert "g_decommitted_units" in src
     # SIGSEGV/SIGBUS handler must delegate to write_watch_fault (page_watch + texture write_watch)
