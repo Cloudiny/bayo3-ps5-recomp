@@ -127,6 +127,16 @@ python3 scripts/prepare_bayo3_shaders.py --romfs /path/to/bayo3_1.2.0_decrypted/
 ./scripts/build_reproducible_appimage.sh
 ```
 
+### Windows 10/11 Setup & Usage (WSL2 / Offline Windows Builder)
+
+1. Enable **WSL2** on Windows 10 (2004+) / Windows 11 64-bit by running in **PowerShell as Administrator**:
+   ```powershell
+   wsl --install --no-distribution
+   ```
+   Reboot if prompted, verify `wsl --status` shows Default Version `2`, and confirm Intel VT-x / AMD-V virtualization is enabled in BIOS.
+2. When using a pre-built offline Windows release ZIP (`PS5Bayo3Builder-v<version>-windows-x64.zip`), **extract the entire archive** to a short local folder (e.g., `C:\PS5Bayo3Builder\`) and run **`PS5Bayo3Builder.exe`**. On first build/verify, it automatically imports its own private WSL2 environment (`PS5Bayo3Builder-v2` under `%LOCALAPPDATA%`) and bundled `ps5-kit-v1` SDK without modifying personal WSL distros.
+3. **Troubleshooting:** If you see `The offline WSL filesystem is missing. Extract the complete release ZIP.`, verify you extracted the complete offline release archive (`PS5Bayo3Builder.exe`, `runtime/`, and `project/` including `wsl-rootfs.tar`). For `0x80370102`, enable BIOS virtualization and run `wsl --update` as Administrator. Alternatively, clone and build directly inside WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`).
+
 ---
 
 ## Licensing & Attribution
