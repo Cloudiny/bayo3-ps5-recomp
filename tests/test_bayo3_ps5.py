@@ -240,6 +240,8 @@ def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
     assert 'setenv("NX_PIPE_THREADS", "1", 0);' in plat_src
     assert 'setenv("NX_ASYNC_PIPELINES", "1", 0);' in plat_src
     assert 'setenv("NX_EXTENDED_DYNAMIC_STATE", "1", 0);' in plat_src
+    assert 'setenv("NX_ASTC_CACHE_MB", "64", 0);' in plat_src
+    assert 'setenv("NX_TEX_PREP_MB", "64", 0);' in plat_src
     assert "b3_scene_clock.cpp" in build_src
     assert "radv_pipeline_lock" in build_src
     assert "nvn_pipeline_cache.cpp" in build_src

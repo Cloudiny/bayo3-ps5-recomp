@@ -1030,8 +1030,10 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_COPY_BEHIND", "3", 0);
     setenv("NX_COPY_THREADS", "6", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
-    setenv("NX_ASTC_CACHE_MB", "256", 0);
-    setenv("NX_TEX_PREP_MB", "256", 0);
+    /* Keep host-side texture caches bounded within PS5's 1 GiB Flexible Memory (256+256 MiB
+     * starves mspace after ~40 min at 4K -> black textures + std::bad_alloc in deswizzle_texture). */
+    setenv("NX_ASTC_CACHE_MB", "64", 0);
+    setenv("NX_TEX_PREP_MB", "64", 0);
     /* Live 60/30 FPS cap from bayo3.ini (60 FPS unlocked by default; FrameGen disabled) */
     {
         std::string saved_cap = nx::plat::setting("fps_cap");
