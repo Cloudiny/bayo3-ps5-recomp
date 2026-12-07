@@ -94,7 +94,7 @@ bool ps5_native_video_available() {
     return true;
 }
 
-void movie_vtable_init() {}
+/* movie_vtable_init() is provided by upstream runtime/src/hle_movie_api.cpp (NX_MOVIE_VTABLE=1). */
 
 }  // namespace nx::plat
 

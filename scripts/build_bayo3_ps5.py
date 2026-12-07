@@ -68,6 +68,8 @@ UPSTREAM_RUNTIME_SOURCES: tuple[str, ...] = (
     "runtime/src/svc_opus.cpp",
     "runtime/src/movie.cpp",
     "runtime/src/hle_movie.cpp",
+    "runtime/src/hle_movie_api.cpp",
+    "runtime/src/movie_host_decoder.cpp",
     "runtime/src/b3_scene_clock.cpp",
     "runtime/src/b3_fps_counters.cpp",
     "runtime/src/b3_model_lod.cpp",
@@ -172,6 +174,16 @@ def resolve_ps5_sdk(cli_sdk: Path | None = None) -> Path:
     )
 
 
+def _write_if_changed(path: Path, text: str) -> None:
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return
+        except OSError:
+            pass
+    path.write_text(text, encoding="utf-8")
+
+
 def stage_ps5_headers(work_root: Path) -> Path:
     """Create isolated Vulkan + PS5-patched runtime.h headers under *work_root* without mutating upstream."""
     inc_root = work_root / "ps5_stage_inc"
@@ -193,7 +205,7 @@ def stage_ps5_headers(work_root: Path) -> Path:
     if PS5_RUNTIME_VA_PATCH_MARKER not in src_text:
         raise RuntimeError(f"Expected VA layout marker not found in {upstream_rt}")
     patched = src_text.replace(PS5_RUNTIME_VA_PATCH_MARKER, PS5_RUNTIME_VA_PATCH_BLOCK, 1)
-    (nx_dir / "runtime.h").write_text(patched, encoding="utf-8")
+    _write_if_changed(nx_dir / "runtime.h", patched)
     return inc_root
 
 
@@ -317,7 +329,11 @@ def generate_ninja_build(
         return s.replace("{kit}", str(kit)).replace("{KIT}", str(kit)).replace("{SDK}", str(kit / "sdk"))
 
     rt_flags = build_cxx_flags(
-        sdk_root, stage_inc, opt="-O2", exceptions_rtti=True, extra_defs=("-DBAYO3_PS5_FULL_MAIN=1",)
+        sdk_root,
+        stage_inc,
+        opt="-O2",
+        exceptions_rtti=True,
+        extra_defs=("-DBAYO3_PS5_FULL_MAIN=1", "-DNX_MOVIE_VTABLE=1"),
     )
     gen_flags = build_cxx_flags(sdk_root, stage_inc, opt="-Os", exceptions_rtti=False)
     gen_eh_flags = [
@@ -408,7 +424,7 @@ namespace nx {"""
         ),
         1,
     )
-    staged_opus.write_text(opus_patched, encoding="utf-8")
+    _write_if_changed(staged_opus, opus_patched)
 
     # Stage PS5 x86-64 System V cooperative fiber switcher into ps5_stage_src/hle_fiber.cpp (non-mutating)
     fiber_src = UPSTREAM_ROOT / "runtime/src/hle_fiber.cpp"
@@ -491,7 +507,7 @@ __asm__(
         "#if defined(NX_FIBER_PS5_X64)\n        free(fiber.allocation);\n#else\n        munmap(fiber.allocation, fiber.allocation_size);\n#endif",
     )
     staged_fiber = stage_src / "hle_fiber.cpp"
-    staged_fiber.write_text(fiber_text, encoding="utf-8")
+    _write_if_changed(staged_fiber, fiber_text)
 
     # Stage PS5-optimized nvn_copy_behind.h (read snapshot from cached guest RAM s.from instead of GPU ring s.to!)
     # and nvn_vk.cpp (position HUD top-left when menu is closed, centered when menu is open) without mutating upstream.
@@ -503,7 +519,7 @@ __asm__(
         "if (s.snapshot) std::memcpy(s.snapshot, s.from, size_t(s.bytes));",
         1,
     )
-    (stage_nvn / "nvn_copy_behind.h").write_text(cb_hdr_patched, encoding="utf-8")
+    _write_if_changed(stage_nvn / "nvn_copy_behind.h", cb_hdr_patched)
 
     staged_nvn_map: dict[str, Path] = {}
     for cb_user in (
@@ -526,7 +542,7 @@ __asm__(
         1,
     )
     staged_nvn_vk = stage_nvn / "nvn_vk.cpp"
-    staged_nvn_vk.write_text(nvn_vk_patched, encoding="utf-8")
+    _write_if_changed(staged_nvn_vk, nvn_vk_patched)
     staged_nvn_map["runtime/src/nvn/nvn_vk.cpp"] = staged_nvn_vk
 
     # Stage PS5-optimized nvn_caps.cpp: prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (type 3 DVC/h1 UMA)
@@ -551,7 +567,7 @@ __asm__(
         1,
     )
     staged_nvn_caps = stage_nvn / "nvn_caps.cpp"
-    staged_nvn_caps.write_text(nvn_caps_patched, encoding="utf-8")
+    _write_if_changed(staged_nvn_caps, nvn_caps_patched)
     staged_nvn_map["runtime/src/nvn/nvn_caps.cpp"] = staged_nvn_caps
 
     # Stage PS5-native movie.cpp: route cutscene decoding through ps5/movie_ps5.cpp (libavcodec.a VP9/VP8)
@@ -559,7 +575,7 @@ __asm__(
     movie_src = (UPSTREAM_ROOT / "runtime/src/movie.cpp").read_text(encoding="utf-8")
     movie_patched = movie_src.replace("defined(__ANDROID__)", "(defined(__ANDROID__) || defined(__PROSPERO__))")
     staged_movie = stage_src / "movie.cpp"
-    staged_movie.write_text(movie_patched, encoding="utf-8")
+    _write_if_changed(staged_movie, movie_patched)
 
     all_objs: list[Path] = []
     for rel in UPSTREAM_RUNTIME_SOURCES:

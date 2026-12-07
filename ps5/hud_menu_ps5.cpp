@@ -1,12 +1,14 @@
 /*
- * bayo3-ps5-recomp — Bayonetta 3 Umbran Violet & Moonlit Gold PS5 HUD + Essential Menu.
+ * bayo3-ps5-recomp — Premium Bayonetta 3 Umbran Triple-Moon PS5 HUD + Essential Menu.
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Minimalist PS5-only overlay rendered via the runtime's native settings_panel() RGBA8 seam:
- *   - Compact top-left FPS / frame-time pill when menu is closed (toggleable).
- *   - Centered Essential PS5 Menu (toggle: L1+R1+Options or L3+R3) with Bayonetta 3 styling:
- *       Midnight Indigo (#0c0814), Umbran Violet (#c77dff), Moonlit Gold (#f5d380),
- *       Crimson Umbra (#e03e7d).
+ * Rendered natively via the runtime's settings_panel() RGBA8 alpha-blended overlay seam:
+ *   - Compact chamfered Umbran glass FPS HUD pill in top-left (toggleable).
+ *   - Centered Premium Bayonetta 3 PS5 Menu (toggle: L1+R1+Options or L3+R3):
+ *       * Triple-Moon Umbran Seal emblem + subtle radial amethyst/magenta nebula glow
+ *       * Beveled gothic double-frame border with moonlit gold filigree & corner jewels
+ *       * Visual toggle pills, gradient volume slider bar, render scale meter
+ *       * Discreet bottom-right port signature (github.com/Cloudiny)
  */
 #include <algorithm>
 #include <atomic>
@@ -55,17 +57,294 @@ constexpr uint32_t kBtnCross = 0x00004000u;
 struct Rgba {
     uint8_t r, g, b, a;
 };
-constexpr Rgba kBgDeep{0x0c, 0x08, 0x14, 0xeb};       /* Midnight Indigo #0c0814 */
-constexpr Rgba kBgPanel{0x16, 0x0e, 0x26, 0xf2};      /* Deep Umbra #160e26 */
-constexpr Rgba kBgRowSel{0x2b, 0x18, 0x48, 0xff};     /* Selected Violet #2b1848 */
-constexpr Rgba kViolet{0xc7, 0x7d, 0xff, 0xff};       /* Umbran Violet #c77dff */
-constexpr Rgba kVioletDim{0x7b, 0x4b, 0xa8, 0xff};    /* Muted Violet #7b4ba8 */
-constexpr Rgba kGold{0xf5, 0xd3, 0x80, 0xff};         /* Moonlit Gold #f5d380 */
-constexpr Rgba kCrimson{0xe0, 0x3e, 0x7d, 0xff};      /* Crimson Umbra #e03e7d */
-constexpr Rgba kTextMain{0xf4, 0xee, 0xff, 0xff};     /* Starlight White */
-constexpr Rgba kTextMuted{0xa9, 0x98, 0xc4, 0xff};    /* Soft Lavender */
 
-/* Compact 5x7 uppercase + digit + symbol bitmap font */
+constexpr Rgba kObsidianTop{0x13, 0x08, 0x24, 0xec};
+constexpr Rgba kObsidianBot{0x07, 0x03, 0x0f, 0xf2};
+constexpr Rgba kVioletBright{0xc7, 0x7d, 0xff, 0xff};
+constexpr Rgba kVioletCore{0x9d, 0x4e, 0xdd, 0xff};
+constexpr Rgba kVioletDeep{0x4b, 0x1d, 0x7a, 0xff};
+constexpr Rgba kMagentaGlow{0xe0, 0x40, 0xfb, 0xff};
+constexpr Rgba kGoldBright{0xf6, 0xd8, 0x89, 0xff};
+constexpr Rgba kGoldAntique{0xc4, 0x9b, 0x45, 0xff};
+constexpr Rgba kCrimson{0xe8, 0x3f, 0x7f, 0xff};
+constexpr Rgba kStarlight{0xf7, 0xf1, 0xff, 0xff};
+constexpr Rgba kLavender{0xb6, 0xa3, 0xd4, 0xff};
+constexpr Rgba kMutedSig{0x8e, 0x7a, 0xb0, 0xd0};
+
+inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+inline Rgba lerp_rgba(Rgba a, Rgba b, float t) {
+    t = clamp01(t);
+    return {
+        static_cast<uint8_t>(a.r + (b.r - a.r) * t + 0.5f),
+        static_cast<uint8_t>(a.g + (b.g - a.g) * t + 0.5f),
+        static_cast<uint8_t>(a.b + (b.b - a.b) * t + 0.5f),
+        static_cast<uint8_t>(a.a + (b.a - a.a) * t + 0.5f),
+    };
+}
+
+/* Porter-Duff source-over alpha blending onto RGBA8 canvas */
+inline void blend_px(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh, int x, int y, Rgba src) {
+    if (x < 0 || y < 0 || x >= static_cast<int>(bw) || y >= static_cast<int>(bh) || src.a == 0) return;
+    uint8_t *dst = &buf[(static_cast<size_t>(y) * bw + static_cast<size_t>(x)) * 4u];
+    if (src.a == 255) {
+        dst[0] = src.r;
+        dst[1] = src.g;
+        dst[2] = src.b;
+        dst[3] = 255;
+        return;
+    }
+    const float sa = src.a / 255.0f;
+    const float da = dst[3] / 255.0f;
+    const float oa = sa + da * (1.0f - sa);
+    if (oa <= 1e-5f) return;
+    const float inv_oa = 1.0f / oa;
+    dst[0] = static_cast<uint8_t>(std::min(255.0f, (src.r * sa + dst[0] * da * (1.0f - sa)) * inv_oa + 0.5f));
+    dst[1] = static_cast<uint8_t>(std::min(255.0f, (src.g * sa + dst[1] * da * (1.0f - sa)) * inv_oa + 0.5f));
+    dst[2] = static_cast<uint8_t>(std::min(255.0f, (src.b * sa + dst[2] * da * (1.0f - sa)) * inv_oa + 0.5f));
+    dst[3] = static_cast<uint8_t>(std::min(255.0f, oa * 255.0f + 0.5f));
+}
+
+/* Additive luminous glow blend */
+inline void add_glow_px(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh, int x, int y, Rgba src, float intensity) {
+    if (x < 0 || y < 0 || x >= static_cast<int>(bw) || y >= static_cast<int>(bh) || intensity <= 0.0f) return;
+    uint8_t *dst = &buf[(static_cast<size_t>(y) * bw + static_cast<size_t>(x)) * 4u];
+    const float k = clamp01(intensity) * (src.a / 255.0f);
+    dst[0] = static_cast<uint8_t>(std::min(255.0f, dst[0] + src.r * k));
+    dst[1] = static_cast<uint8_t>(std::min(255.0f, dst[1] + src.g * k));
+    dst[2] = static_cast<uint8_t>(std::min(255.0f, dst[2] + src.b * k));
+    dst[3] = static_cast<uint8_t>(std::min(255.0f, dst[3] + src.a * k * 0.65f));
+}
+
+/* Signed distance to a chamfered (beveled-corner) rectangle centered at (cx, cy) */
+inline float sd_chamfer_box(float px, float py, float cx, float cy, float hw, float hh, float ch) {
+    float dx = std::fabs(px - cx) - hw;
+    float dy = std::fabs(py - cy) - hh;
+    float d_box = std::max(dx, dy);
+    float d_ch = (std::fabs(px - cx) + std::fabs(py - cy) - (hw + hh - ch)) * 0.70710678f;
+    return std::max(d_box, d_ch);
+}
+
+/* Signed distance to a rounded pill/box */
+inline float sd_round_box(float px, float py, float cx, float cy, float hw, float hh, float r) {
+    float qx = std::fabs(px - cx) - (hw - r);
+    float qy = std::fabs(py - cy) - (hh - r);
+    float ox = std::max(qx, 0.0f);
+    float oy = std::max(qy, 0.0f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+/* Signed distance to a line segment */
+inline float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = denom > 1e-6f ? clamp01((pax * bax + pay * bay) / denom) : 0.0f;
+    float dx = pax - bax * h;
+    float dy = pay - bay * h;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+void fill_rect_blend(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                     int x0, int y0, int w, int h, Rgba col) {
+    int x1 = std::min<int>(static_cast<int>(bw), x0 + w);
+    int y1 = std::min<int>(static_cast<int>(bh), y0 + h);
+    x0 = std::max(0, x0);
+    y0 = std::max(0, y0);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            blend_px(buf, bw, bh, x, y, col);
+        }
+    }
+}
+
+void draw_round_pill(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                     float x0, float y0, float w, float h, float r,
+                     Rgba fill_l, Rgba fill_r, Rgba border, float border_w) {
+    const float cx = x0 + w * 0.5f;
+    const float cy = y0 + h * 0.5f;
+    const float hw = w * 0.5f;
+    const float hh = h * 0.5f;
+    int ix0 = std::max(0, static_cast<int>(std::floor(x0 - 2.0f)));
+    int iy0 = std::max(0, static_cast<int>(std::floor(y0 - 2.0f)));
+    int ix1 = std::min<int>(static_cast<int>(bw), static_cast<int>(std::ceil(x0 + w + 2.0f)));
+    int iy1 = std::min<int>(static_cast<int>(bh), static_cast<int>(std::ceil(y0 + h + 2.0f)));
+    for (int y = iy0; y < iy1; ++y) {
+        for (int x = ix0; x < ix1; ++x) {
+            float d = sd_round_box(x + 0.5f, y + 0.5f, cx, cy, hw, hh, r);
+            if (d > 1.2f) continue;
+            float cov = clamp01(0.5f - d);
+            if (cov > 0.0f) {
+                float t = clamp01((x + 0.5f - x0) / std::max(1.0f, w));
+                Rgba f = lerp_rgba(fill_l, fill_r, t);
+                f.a = static_cast<uint8_t>(f.a * cov);
+                blend_px(buf, bw, bh, x, y, f);
+            }
+            if (border_w > 0.0f && border.a > 0) {
+                float bd = std::fabs(d + border_w * 0.5f) - border_w * 0.5f;
+                float bcov = clamp01(0.6f - bd);
+                if (bcov > 0.0f) {
+                    Rgba b = border;
+                    b.a = static_cast<uint8_t>(b.a * bcov);
+                    blend_px(buf, bw, bh, x, y, b);
+                }
+            }
+        }
+    }
+}
+
+void draw_diamond(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                  float cx, float cy, float radius, Rgba fill, Rgba glow) {
+    int ix0 = std::max(0, static_cast<int>(std::floor(cx - radius - 5.0f)));
+    int iy0 = std::max(0, static_cast<int>(std::floor(cy - radius - 5.0f)));
+    int ix1 = std::min<int>(static_cast<int>(bw), static_cast<int>(std::ceil(cx + radius + 5.0f)));
+    int iy1 = std::min<int>(static_cast<int>(bh), static_cast<int>(std::ceil(cy + radius + 5.0f)));
+    for (int y = iy0; y < iy1; ++y) {
+        for (int x = ix0; x < ix1; ++x) {
+            float d = (std::fabs(x + 0.5f - cx) + std::fabs(y + 0.5f - cy)) - radius;
+            if (d < 4.0f && glow.a > 0) {
+                float g = std::exp(-std::max(0.0f, d) * 0.55f) * 0.55f;
+                add_glow_px(buf, bw, bh, x, y, glow, g);
+            }
+            float cov = clamp01(0.55f - d);
+            if (cov > 0.0f) {
+                Rgba c = fill;
+                c.a = static_cast<uint8_t>(c.a * cov);
+                blend_px(buf, bw, bh, x, y, c);
+            }
+        }
+    }
+}
+
+/* Signature Bayonetta 3 Triple-Moon Umbran Seal (central runic moon + flanking crescents + glowing '3' slash) */
+void draw_umbran_triple_moon(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                             float cx, float cy, float R, float alpha_scale) {
+    const float span_x = R * 2.45f;
+    const float span_y = R * 1.45f;
+    int ix0 = std::max(0, static_cast<int>(std::floor(cx - span_x)));
+    int iy0 = std::max(0, static_cast<int>(std::floor(cy - span_y)));
+    int ix1 = std::min<int>(static_cast<int>(bw), static_cast<int>(std::ceil(cx + span_x)));
+    int iy1 = std::min<int>(static_cast<int>(bh), static_cast<int>(std::ceil(cy + span_y)));
+
+    const float side_dx = R * 1.18f;
+    const float side_r = R * 0.72f;
+    const float cut_off = R * 0.42f;
+    const float cut_r = R * 0.62f;
+
+    /* Stylized luminous '3' slash segments inspired by Bayonetta 3 emblem */
+    const float s0x = cx - R * 0.28f, s0y = cy - R * 0.56f;
+    const float s1x = cx + R * 0.34f, s1y = cy - R * 0.68f;
+    const float s2x = cx - R * 0.14f, s2y = cy - R * 0.04f;
+    const float s3x = cx + R * 0.26f, s3y = cy + R * 0.20f;
+    const float s4x = cx - R * 0.22f, s4y = cy + R * 0.74f;
+
+    for (int y = iy0; y < iy1; ++y) {
+        for (int x = ix0; x < ix1; ++x) {
+            const float px = x + 0.5f;
+            const float py = y + 0.5f;
+            const float dx = px - cx;
+            const float dy = py - cy;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float ang = std::atan2(dy, dx);
+
+            /* Soft violet/magenta aura behind seal */
+            if (dist < R * 1.65f) {
+                float aura = std::exp(-(dist * dist) / (R * R * 1.35f)) * 0.32f * alpha_scale;
+                Rgba glow = lerp_rgba(kVioletCore, kMagentaGlow, clamp01(0.5f + dy / (2.0f * R)));
+                add_glow_px(buf, bw, bh, x, y, glow, aura);
+            }
+
+            /* Left & Right flanking Umbran crescents */
+            for (int side : {-1, 1}) {
+                float sx = cx + side * side_dx;
+                float d_outer = std::hypot(px - sx, py - cy) - side_r;
+                float d_cut = std::hypot(px - (sx + side * cut_off), py - cy) - cut_r;
+                float d_cresc = std::max(d_outer, -d_cut);
+                if (d_cresc < 1.2f) {
+                    /* Dark etched interior + glowing violet rim */
+                    float cov = clamp01(0.5f - d_cresc);
+                    float rim = clamp01(1.35f - std::fabs(d_cresc));
+                    Rgba fill = {0x3d, 0x1e, 0x68, static_cast<uint8_t>(110 * cov * alpha_scale)};
+                    blend_px(buf, bw, bh, x, y, fill);
+                    if (rim > 0.0f) {
+                        Rgba edge = lerp_rgba(kVioletBright, kMagentaGlow, clamp01(0.5f + dy / (2.0f * side_r)));
+                        edge.a = static_cast<uint8_t>(220 * rim * alpha_scale);
+                        blend_px(buf, bw, bh, x, y, edge);
+                    }
+                    /* Subtle inner runic arc inside crescent */
+                    float arc_d = std::fabs(std::hypot(px - sx, py - cy) - side_r * 0.80f);
+                    if (d_cresc < -1.0f && arc_d < 0.85f) {
+                        Rgba rune = kVioletBright;
+                        rune.a = static_cast<uint8_t>(115 * (1.0f - arc_d / 0.85f) * alpha_scale);
+                        blend_px(buf, bw, bh, x, y, rune);
+                    }
+                }
+            }
+
+            /* Central Umbran Moon Disc & Concentric Runic Rings */
+            if (dist <= R + 1.5f) {
+                float disc_cov = clamp01(0.5f - (dist - R));
+                if (disc_cov > 0.0f) {
+                    Rgba disc = lerp_rgba({0x2a, 0x13, 0x4b, 175}, {0x15, 0x09, 0x2a, 200}, clamp01(dist / R));
+                    disc.a = static_cast<uint8_t>(disc.a * disc_cov * alpha_scale);
+                    blend_px(buf, bw, bh, x, y, disc);
+                }
+
+                /* Outer bright moon ring */
+                float r_out = std::fabs(dist - R);
+                if (r_out < 1.6f) {
+                    Rgba ring = lerp_rgba(kVioletBright, kMagentaGlow, clamp01(0.5f + dy / (2.0f * R)));
+                    ring.a = static_cast<uint8_t>(240 * clamp01(1.0f - r_out / 1.6f) * alpha_scale);
+                    blend_px(buf, bw, bh, x, y, ring);
+                }
+
+                /* Inner concentric ring + clockwork runic ticks */
+                float r_mid = std::fabs(dist - R * 0.78f);
+                if (r_mid < 1.0f) {
+                    Rgba ring = kVioletBright;
+                    ring.a = static_cast<uint8_t>(150 * (1.0f - r_mid) * alpha_scale);
+                    blend_px(buf, bw, bh, x, y, ring);
+                }
+                if (dist > R * 0.81f && dist < R * 0.96f) {
+                    float sector = std::fmod((ang + 3.14159265f) * (24.0f / 6.2831853f), 1.0f);
+                    if (sector < 0.24f) {
+                        Rgba tick = kGoldBright;
+                        tick.a = static_cast<uint8_t>(120 * alpha_scale);
+                        blend_px(buf, bw, bh, x, y, tick);
+                    }
+                }
+
+                /* Offset inner sub-moon circle (authentic Bayo3 clockwork motif) */
+                float sub_d = std::fabs(std::hypot(dx + R * 0.26f, dy + R * 0.22f) - R * 0.34f);
+                if (sub_d < 1.0f) {
+                    Rgba sub = kVioletBright;
+                    sub.a = static_cast<uint8_t>(135 * (1.0f - sub_d) * alpha_scale);
+                    blend_px(buf, bw, bh, x, y, sub);
+                }
+            }
+
+            /* Radiant Bayonetta 3 lightning-slash '3' centerpiece */
+            float d_sl = std::min({
+                sd_segment(px, py, s0x, s0y, s1x, s1y),
+                sd_segment(px, py, s1x, s1y, s2x, s2y),
+                sd_segment(px, py, s2x, s2y, s3x, s3y),
+                sd_segment(px, py, s3x, s3y, s4x, s4y),
+            });
+            if (d_sl < 6.0f) {
+                float glow = std::exp(-d_sl * 0.55f) * 0.85f * alpha_scale;
+                add_glow_px(buf, bw, bh, x, y, kMagentaGlow, glow);
+                float core = clamp01(1.35f - d_sl);
+                if (core > 0.0f) {
+                    Rgba w = kStarlight;
+                    w.a = static_cast<uint8_t>(255 * core * alpha_scale);
+                    blend_px(buf, bw, bh, x, y, w);
+                }
+            }
+        }
+    }
+}
+
+/* Crisp 5x7 uppercase + digit + symbol bitmap font */
 struct Glyph {
     char ch;
     uint8_t rows[7];
@@ -132,46 +411,53 @@ const uint8_t *find_glyph(char c) {
     return kFont[0].rows;
 }
 
-void fill_rect(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
-               int x0, int y0, int w, int h, Rgba col) {
-    int x1 = std::min<int>(static_cast<int>(bw), x0 + w);
-    int y1 = std::min<int>(static_cast<int>(bh), y0 + h);
-    x0 = std::max(0, x0);
-    y0 = std::max(0, y0);
-    for (int y = y0; y < y1; ++y) {
-        uint8_t *row = &buf[(static_cast<size_t>(y) * bw + static_cast<size_t>(x0)) * 4u];
-        for (int x = x0; x < x1; ++x) {
-            row[0] = col.r;
-            row[1] = col.g;
-            row[2] = col.b;
-            row[3] = col.a;
-            row += 4;
-        }
-    }
-}
-
-void draw_border(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
-                 int x, int y, int w, int h, int t, Rgba col) {
-    fill_rect(buf, bw, bh, x, y, w, t, col);
-    fill_rect(buf, bw, bh, x, y + h - t, w, t, col);
-    fill_rect(buf, bw, bh, x, y, t, h, col);
-    fill_rect(buf, bw, bh, x + w - t, y, t, h, col);
+int measure_text(const char *text, int scale, int letter_gap) {
+    if (!text || !*text) return 0;
+    int len = static_cast<int>(std::strlen(text));
+    return len * (5 * scale + letter_gap) - letter_gap;
 }
 
 void draw_text(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
-               int x, int y, int scale, const char *text, Rgba col) {
+               int x, int y, int scale, const char *text, Rgba col,
+               int letter_gap = -1, bool shadow = true) {
+    if (letter_gap < 0) letter_gap = scale;
     int cx = x;
+    const Rgba sh{0x05, 0x02, 0x0c, static_cast<uint8_t>(col.a * 0.72f)};
     for (const char *p = text; *p; ++p) {
         const uint8_t *rows = find_glyph(*p);
         for (int ry = 0; ry < 7; ++ry) {
             uint8_t bits = rows[ry];
             for (int rx = 0; rx < 5; ++rx) {
                 if (bits & (0x10u >> rx)) {
-                    fill_rect(buf, bw, bh, cx + rx * scale, y + ry * scale, scale, scale, col);
+                    if (shadow) {
+                        fill_rect_blend(buf, bw, bh, cx + rx * scale + 1, y + ry * scale + 1, scale, scale, sh);
+                    }
+                    fill_rect_blend(buf, bw, bh, cx + rx * scale, y + ry * scale, scale, scale, col);
                 }
             }
         }
-        cx += 6 * scale;
+        cx += 5 * scale + letter_gap;
+    }
+}
+
+void draw_filigree_divider(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                           int x0, int x1, int y, bool center_jewel) {
+    const int mid = (x0 + x1) / 2;
+    const float half = std::max(1.0f, static_cast<float>(x1 - x0) * 0.5f);
+    for (int x = x0; x <= x1; ++x) {
+        float t = 1.0f - std::fabs(static_cast<float>(x - mid)) / half;
+        float fade = t * t;
+        Rgba c = lerp_rgba(kVioletCore, kGoldBright, fade);
+        c.a = static_cast<uint8_t>(210.0f * fade);
+        blend_px(buf, bw, bh, x, y, c);
+        if (fade > 0.35f) {
+            Rgba c2 = kVioletBright;
+            c2.a = static_cast<uint8_t>(70.0f * fade);
+            blend_px(buf, bw, bh, x, y + 1, c2);
+        }
+    }
+    if (center_jewel) {
+        draw_diamond(buf, bw, bh, static_cast<float>(mid), static_cast<float>(y) + 0.5f, 4.5f, kGoldBright, kMagentaGlow);
     }
 }
 
@@ -214,51 +500,160 @@ void save_ps5_ini_locked() {
 }
 
 void render_hud_locked() {
-    constexpr uint32_t W = 340;
+    constexpr uint32_t W = 336;
     constexpr uint32_t H = 44;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
 
-    fill_rect(g_rgba, W, H, 0, 0, W, H, kBgDeep);
-    draw_border(g_rgba, W, H, 0, 0, W, H, 2, kViolet);
-    /* Accent Umbran gold bar on left */
-    fill_rect(g_rgba, W, H, 2, 2, 5, H - 4, kGold);
+    const float cx = W * 0.5f;
+    const float cy = H * 0.5f;
+    const float hw = (W - 6.0f) * 0.5f;
+    const float hh = (H - 6.0f) * 0.5f;
+    const float ch = 10.0f;
 
-    char line[64];
-    std::snprintf(line, sizeof(line), "BAYO3 PS5 | %4.1f FPS  %4.1f MS", g_fps_value, g_ms_value);
-    draw_text(g_rgba, W, H, 16, 15, 2, line, kGold);
-    /* Highlight FPS text in Umbran Violet if < 25 fps */
-    if (g_fps_value > 0.1f && g_fps_value < 25.0f) {
-        char ftxt[24];
-        std::snprintf(ftxt, sizeof(ftxt), "%4.1f FPS", g_fps_value);
-        draw_text(g_rgba, W, H, 16 + 12 * 12, 15, 2, ftxt, kCrimson);
+    /* Chamfered obsidian glass HUD pill with subtle amethyst-to-gold rim */
+    for (uint32_t y = 0; y < H; ++y) {
+        const float ty = static_cast<float>(y) / static_cast<float>(H);
+        for (uint32_t x = 0; x < W; ++x) {
+            const float px = x + 0.5f;
+            const float py = y + 0.5f;
+            const float d = sd_chamfer_box(px, py, cx, cy, hw, hh, ch);
+            if (d > 2.5f) continue;
+            if (d > 0.0f) {
+                float aura = std::exp(-d * 1.1f) * 0.35f;
+                add_glow_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), kVioletCore, aura);
+            }
+            float cov = clamp01(0.5f - d);
+            if (cov > 0.0f) {
+                Rgba bg = lerp_rgba(kObsidianTop, kObsidianBot, ty);
+                bg.a = static_cast<uint8_t>(224.0f * cov);
+                blend_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), bg);
+            }
+            float bd = std::fabs(d + 0.8f) - 0.8f;
+            float bcov = clamp01(0.55f - bd);
+            if (bcov > 0.0f) {
+                float tx = static_cast<float>(x) / static_cast<float>(W);
+                Rgba edge = lerp_rgba(kGoldBright, kVioletBright, clamp01(tx * 1.3f));
+                edge.a = static_cast<uint8_t>(235.0f * bcov);
+                blend_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), edge);
+            }
+        }
     }
+
+    /* Mini glowing Umbran Moon & gold diamond emblem on left */
+    draw_diamond(g_rgba, W, H, 20.0f, cy, 5.5f, kGoldBright, kMagentaGlow);
+
+    draw_text(g_rgba, W, H, 34, 15, 2, "BAYO3", kGoldBright, 2);
+    fill_rect_blend(g_rgba, W, H, 108, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
+
+    char ftxt[24];
+    std::snprintf(ftxt, sizeof(ftxt), "%4.1f FPS", g_fps_value);
+    Rgba fcol = (g_fps_value > 0.1f && g_fps_value < 25.0f) ? kCrimson : kStarlight;
+    draw_text(g_rgba, W, H, 120, 15, 2, ftxt, fcol, 2);
+
+    char mtxt[24];
+    std::snprintf(mtxt, sizeof(mtxt), "%4.1f MS", g_ms_value);
+    draw_text(g_rgba, W, H, 232, 15, 2, mtxt, kLavender, 1);
+
     ++g_ui_version;
 }
 
 void render_menu_locked() {
-    constexpr uint32_t W = 580;
-    constexpr uint32_t H = 416;
+    constexpr uint32_t W = 680;
+    constexpr uint32_t H = 524;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
 
-    /* Outer Midnight Indigo frame + double Umbran Violet / Moonlit Gold border */
-    fill_rect(g_rgba, W, H, 0, 0, W, H, kBgDeep);
-    draw_border(g_rgba, W, H, 0, 0, W, H, 3, kViolet);
-    draw_border(g_rgba, W, H, 6, 6, W - 12, H - 12, 1, kGold);
+    const float cx = W * 0.5f;
+    const float cy = H * 0.5f;
+    const float pad = 14.0f;
+    const float hw = (W - pad * 2.0f) * 0.5f;
+    const float hh = (H - pad * 2.0f) * 0.5f;
+    const float ch = 22.0f;
 
-    /* Header banner */
-    fill_rect(g_rgba, W, H, 8, 8, W - 16, 66, kBgPanel);
-    fill_rect(g_rgba, W, H, 8, 72, W - 16, 2, kVioletDim);
-    draw_text(g_rgba, W, H, 26, 16, 3, "BAYONETTA 3  PS5", kGold);
-    draw_text(g_rgba, W, H, 26, 48, 2, "PORT BY GITHUB.COM/CLOUDINY", kViolet);
+    /* 1. Outer soft amethyst/magenta aura + chamfered obsidian glass panel + double gothic frame */
+    for (uint32_t y = 0; y < H; ++y) {
+        const float py = y + 0.5f;
+        const float ty = clamp01((py - pad) / (H - pad * 2.0f));
+        for (uint32_t x = 0; x < W; ++x) {
+            const float px = x + 0.5f;
+            const float tx = clamp01((px - pad) / (W - pad * 2.0f));
+            const float d = sd_chamfer_box(px, py, cx, cy, hw, hh, ch);
 
-    char perf[48];
+            if (d > 14.0f) continue;
+
+            /* Luminous outer Umbran shadow/glow */
+            if (d > 0.0f) {
+                float glow = std::exp(-d * 0.24f) * 0.52f;
+                Rgba aura = lerp_rgba(kVioletCore, kMagentaGlow, std::fabs(tx - 0.5f) * 1.6f);
+                add_glow_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), aura, glow);
+                continue;
+            }
+
+            /* Deep midnight-obsidian vertical gradient interior */
+            float cov = clamp01(0.5f - d);
+            Rgba bg = lerp_rgba(kObsidianTop, kObsidianBot, ty);
+            /* Subtle radial amethyst nebula bloom centered behind the header crest */
+            float nd = std::hypot((px - cx) / 260.0f, (py - 84.0f) / 110.0f);
+            float neb = std::exp(-nd * nd * 1.8f) * 0.42f;
+            bg = lerp_rgba(bg, {0x3c, 0x16, 0x69, 0xf0}, neb);
+            bg.a = static_cast<uint8_t>(bg.a * cov);
+            blend_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), bg);
+
+            /* Outer glowing violet-to-magenta chamfered rim (2.2 px) */
+            float r_out = std::fabs(d + 1.1f) - 1.1f;
+            if (r_out < 0.8f) {
+                float rcov = clamp01(0.6f - r_out);
+                Rgba rim = lerp_rgba(kVioletBright, kMagentaGlow, 0.5f + 0.5f * std::sin((tx + ty) * 3.14159f));
+                rim.a = static_cast<uint8_t>(245.0f * rcov);
+                blend_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), rim);
+            }
+
+            /* Inner antique moonlit-gold filigree frame inset by 8 px */
+            const float d_in = sd_chamfer_box(px, py, cx, cy, hw - 8.0f, hh - 8.0f, ch - 4.0f);
+            float r_in = std::fabs(d_in + 0.55f) - 0.55f;
+            if (r_in < 0.7f) {
+                float icov = clamp01(0.55f - r_in);
+                Rgba gold = lerp_rgba(kGoldAntique, kGoldBright, 1.0f - std::fabs(tx - 0.5f) * 1.4f);
+                gold.a = static_cast<uint8_t>(185.0f * icov);
+                blend_px(g_rgba, W, H, static_cast<int>(x), static_cast<int>(y), gold);
+            }
+        }
+    }
+
+    /* Corner filigree jewels */
+    draw_diamond(g_rgba, W, H, pad + 20.0f, pad + 20.0f, 3.8f, kGoldBright, kVioletBright);
+    draw_diamond(g_rgba, W, H, W - pad - 20.0f, pad + 20.0f, 3.8f, kGoldBright, kVioletBright);
+    draw_diamond(g_rgba, W, H, pad + 20.0f, H - pad - 20.0f, 3.8f, kGoldBright, kVioletBright);
+    draw_diamond(g_rgba, W, H, W - pad - 20.0f, H - pad - 20.0f, 3.8f, kGoldBright, kVioletBright);
+
+    /* 2. Signature Bayonetta 3 Triple-Moon Umbran Seal Header Crest */
+    draw_umbran_triple_moon(g_rgba, W, H, cx, 72.0f, 36.0f, 0.92f);
+
+    /* Centered Spaced Title: B A Y O N E T T A  3 */
+    const char *title = "BAYONETTA 3";
+    int tw = measure_text(title, 3, 6);
+    draw_text(g_rgba, W, H, static_cast<int>(cx) - tw / 2, 114, 3, title, kGoldBright, 6, true);
+
+    /* Subtle subtitle badge */
+    const char *sub = "UMBRAN PS5 MENU";
+    int sw = measure_text(sub, 1, 3);
+    draw_text(g_rgba, W, H, static_cast<int>(cx) - sw / 2, 142, 1, sub, kLavender, 3, true);
+
+    /* Top-right compact FPS telemetry pill inside header */
+    char perf[24];
     std::snprintf(perf, sizeof(perf), "%.1f FPS", g_fps_value);
-    draw_text(g_rgba, W, H, W - 135, 22, 2, perf, kGold);
+    draw_round_pill(g_rgba, W, H, W - 134.0f, 32.0f, 98.0f, 24.0f, 11.0f,
+                    {0x22, 0x0e, 0x3b, 0xcc}, {0x32, 0x14, 0x54, 0xcc}, kGoldAntique, 1.0f);
+    int pw = measure_text(perf, 1, 2);
+    draw_text(g_rgba, W, H, static_cast<int>(W - 134.0f + (98.0f - pw) * 0.5f), 40, 1, perf, kGoldBright, 2, false);
 
+    /* Gold filigree header divider */
+    draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, 158, true);
+
+    /* 3. Interactive Essential PS5 Option Rows */
     const char *labels[kMenuRows] = {
         "FPS HUD",
         "AUDIO VOLUME",
@@ -268,36 +663,123 @@ void render_menu_locked() {
         "EXIT TO PS5 HOME",
     };
 
-    char vals[kMenuRows][32];
-    std::snprintf(vals[0], sizeof(vals[0]), "%s", g_hud_enabled ? "ON" : "OFF");
-    if (kVolSteps[g_vol_idx] == 0) {
-        std::snprintf(vals[1], sizeof(vals[1]), "MUTE");
-    } else {
-        std::snprintf(vals[1], sizeof(vals[1]), "%d%%", kVolSteps[g_vol_idx]);
-    }
-    std::snprintf(vals[2], sizeof(vals[2]), "%d%%", static_cast<int>(kScaleSteps[g_scale_idx] * 100.0f + 0.5f));
-    std::snprintf(vals[3], sizeof(vals[3]), "%s", g_ps5_swap_confirm.load() ? "CROSS (PS5)" : "CIRCLE (NX)");
-    std::snprintf(vals[4], sizeof(vals[4]), "PRESS X / O");
-    std::snprintf(vals[5], sizeof(vals[5]), "CLEAN EXIT");
-
     for (int i = 0; i < kMenuRows; ++i) {
-        int ry = 88 + i * 44;
-        bool sel = (i == g_selected_row);
+        const int ry = 172 + i * 48;
+        const bool sel = (i == g_selected_row);
+        const bool is_exit = (i == 5);
+        const bool is_save = (i == 4);
+
         if (sel) {
-            fill_rect(g_rgba, W, H, 18, ry, W - 36, 38, kBgRowSel);
-            fill_rect(g_rgba, W, H, 18, ry, 5, 38, kGold);
-            draw_border(g_rgba, W, H, 18, ry, W - 36, 38, 1, kViolet);
+            Rgba row_l = is_exit ? Rgba{0x4b, 0x10, 0x2a, 0xd8} : Rgba{0x3c, 0x17, 0x66, 0xdc};
+            Rgba row_r = is_exit ? Rgba{0x22, 0x08, 0x16, 0x90} : Rgba{0x1c, 0x0b, 0x33, 0x90};
+            Rgba row_b = is_exit ? kCrimson : kVioletBright;
+            draw_round_pill(g_rgba, W, H, 38.0f, static_cast<float>(ry), static_cast<float>(W - 76), 40.0f, 8.0f,
+                            row_l, row_r, row_b, 1.2f);
+            /* Glowing left gold/crimson indicator jewel */
+            draw_diamond(g_rgba, W, H, 52.0f, static_cast<float>(ry + 20), 4.8f,
+                         is_exit ? kCrimson : kGoldBright, is_exit ? kCrimson : kMagentaGlow);
+        } else {
+            /* Subtle dark glass resting row */
+            draw_round_pill(g_rgba, W, H, 38.0f, static_cast<float>(ry), static_cast<float>(W - 76), 40.0f, 8.0f,
+                            {0x14, 0x09, 0x24, 0x66}, {0x0e, 0x06, 0x1a, 0x44}, {0x7b, 0x4b, 0xa8, 0x38}, 1.0f);
         }
-        Rgba lcol = (i == 5) ? (sel ? kCrimson : kTextMuted) : (sel ? kGold : kTextMain);
-        Rgba vcol = sel ? kViolet : kTextMuted;
-        draw_text(g_rgba, W, H, 34, ry + 12, 2, labels[i], lcol);
-        draw_text(g_rgba, W, H, 330, ry + 12, 2, vals[i], vcol);
+
+        Rgba lcol = is_exit ? (sel ? kCrimson : kLavender)
+                            : (is_save && sel ? kGoldBright : (sel ? kGoldBright : kStarlight));
+        draw_text(g_rgba, W, H, 68, ry + 13, 2, labels[i], lcol, 2, true);
+
+        /* Right-side bespoke visual controls */
+        const float ctrl_x = 396.0f;
+        if (i == 0) {
+            /* FPS HUD Toggle Switch Pill */
+            const bool on = g_hud_enabled;
+            draw_round_pill(g_rgba, W, H, ctrl_x + 92.0f, static_cast<float>(ry + 9), 116.0f, 22.0f, 11.0f,
+                            on ? Rgba{0x5a, 0x22, 0x99, 0xee} : Rgba{0x1a, 0x12, 0x29, 0xdd},
+                            on ? Rgba{0xa3, 0x35, 0xd8, 0xee} : Rgba{0x24, 0x19, 0x36, 0xdd},
+                            on ? kGoldBright : kVioletDeep, 1.0f);
+            draw_diamond(g_rgba, W, H, on ? (ctrl_x + 194.0f) : (ctrl_x + 106.0f),
+                         static_cast<float>(ry + 20), 5.0f, on ? kGoldBright : kLavender,
+                         on ? kMagentaGlow : Rgba{0, 0, 0, 0});
+            const char *txt = on ? "ON" : "OFF";
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + (on ? 124.0f : 146.0f)), ry + 13, 2, txt,
+                      on ? kStarlight : kLavender, 2, false);
+        } else if (i == 1) {
+            /* Audio Volume Gradient Bar + Percentage */
+            const int vol = kVolSteps[g_vol_idx];
+            const float bar_x = ctrl_x;
+            const float bar_w = 136.0f;
+            const float bar_y = static_cast<float>(ry + 14);
+            draw_round_pill(g_rgba, W, H, bar_x, bar_y, bar_w, 12.0f, 6.0f,
+                            {0x16, 0x0b, 0x28, 0xe0}, {0x1c, 0x0e, 0x32, 0xe0}, kVioletDeep, 1.0f);
+            if (vol > 0) {
+                float fw = std::max(12.0f, bar_w * (vol / 100.0f));
+                draw_round_pill(g_rgba, W, H, bar_x, bar_y, fw, 12.0f, 6.0f,
+                                kVioletCore, kMagentaGlow, kGoldBright, 0.8f);
+                draw_diamond(g_rgba, W, H, bar_x + fw - 4.0f, bar_y + 6.0f, 4.5f, kGoldBright, kMagentaGlow);
+            }
+            char vtxt[16];
+            if (vol == 0) std::snprintf(vtxt, sizeof(vtxt), "MUTE");
+            else std::snprintf(vtxt, sizeof(vtxt), "%3d%%", vol);
+            draw_text(g_rgba, W, H, static_cast<int>(bar_x + bar_w + 14.0f), ry + 13, 2, vtxt,
+                      sel ? kGoldBright : kLavender, 2, false);
+        } else if (i == 2) {
+            /* Render Scale Segmented 4-Step Meter + Percentage */
+            const int pct = static_cast<int>(kScaleSteps[g_scale_idx] * 100.0f + 0.5f);
+            const int active_segs = 4 - g_scale_idx; /* 100%=4, 85%=3, 75%=2, 67%=1 */
+            const float bar_x = ctrl_x;
+            for (int s = 0; s < 4; ++s) {
+                bool lit = (s < active_segs);
+                draw_round_pill(g_rgba, W, H, bar_x + s * 35.0f, static_cast<float>(ry + 14), 29.0f, 12.0f, 5.0f,
+                                lit ? kVioletCore : Rgba{0x16, 0x0b, 0x28, 0xd0},
+                                lit ? kMagentaGlow : Rgba{0x1a, 0x0d, 0x2e, 0xd0},
+                                lit ? kGoldBright : kVioletDeep, 0.9f);
+            }
+            char stxt[16];
+            std::snprintf(stxt, sizeof(stxt), "%3d%%", pct);
+            draw_text(g_rgba, W, H, static_cast<int>(bar_x + 150.0f), ry + 13, 2, stxt,
+                      sel ? kGoldBright : kLavender, 2, false);
+        } else if (i == 3) {
+            /* Confirm Button Pill */
+            const bool swap = g_ps5_swap_confirm.load();
+            const char *btxt = swap ? "CROSS (PS5)" : "CIRCLE (NX)";
+            draw_round_pill(g_rgba, W, H, ctrl_x + 48.0f, static_cast<float>(ry + 8), 160.0f, 24.0f, 11.0f,
+                            {0x24, 0x10, 0x42, 0xd8}, {0x38, 0x18, 0x62, 0xd8},
+                            sel ? kGoldBright : kVioletCore, 1.0f);
+            int bw_t = measure_text(btxt, 2, 1);
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - bw_t) * 0.5f), ry + 13, 2, btxt,
+                      sel ? kStarlight : kLavender, 1, false);
+        } else if (i == 4) {
+            /* Save & Resume Action Pill */
+            draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
+                            sel ? Rgba{0x6b, 0x4b, 0x18, 0xe8} : Rgba{0x22, 0x14, 0x35, 0xc0},
+                            sel ? Rgba{0xa8, 0x7d, 0x2d, 0xe8} : Rgba{0x2c, 0x18, 0x44, 0xc0},
+                            sel ? kGoldBright : kGoldAntique, 1.1f);
+            const char *atxt = "APPLY";
+            int aw = measure_text(atxt, 2, 2);
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 80.0f + (128.0f - aw) * 0.5f), ry + 13, 2, atxt,
+                      sel ? kStarlight : kGoldBright, 2, false);
+        } else if (i == 5) {
+            /* Exit to PS5 Home Action Pill */
+            draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
+                            sel ? Rgba{0x7a, 0x16, 0x3d, 0xe8} : Rgba{0x24, 0x0c, 0x1d, 0xc0},
+                            sel ? Rgba{0xb8, 0x26, 0x5c, 0xe8} : Rgba{0x30, 0x10, 0x26, 0xc0},
+                            sel ? kCrimson : Rgba{0x8a, 0x2c, 0x52, 0xaa}, 1.1f);
+            const char *qtxt = "QUIT";
+            int qw = measure_text(qtxt, 2, 2);
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 80.0f + (128.0f - qw) * 0.5f), ry + 13, 2, qtxt,
+                      sel ? kStarlight : kCrimson, 2, false);
+        }
     }
 
-    /* Footer hint bar */
-    fill_rect(g_rgba, W, H, 8, H - 40, W - 16, 32, kBgPanel);
-    fill_rect(g_rgba, W, H, 8, H - 40, W - 16, 1, kVioletDim);
-    draw_text(g_rgba, W, H, 22, H - 30, 2, "L1+R1+OPT / L3+R3: MENU   D-PAD: MOVE", kTextMuted);
+    /* 4. Subtle Footer Bar + Discreet Bottom-Right Port Signature */
+    draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, H - 56, false);
+
+    draw_text(g_rgba, W, H, 44, H - 40, 1, "L1+R1+OPT / L3+R3: MENU   D-PAD: MOVE   O/X: SELECT", kLavender, 2, false);
+
+    /* Discreet subtle signature tucked in bottom-right corner */
+    const char *sig = "GITHUB.COM/CLOUDINY";
+    int sig_w = measure_text(sig, 1, 2);
+    draw_text(g_rgba, W, H, static_cast<int>(W) - 44 - sig_w, H - 40, 1, sig, kMutedSig, 2, false);
 
     ++g_ui_version;
 }
