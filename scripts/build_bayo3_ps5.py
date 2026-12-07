@@ -2162,6 +2162,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         prep_script = UPSTREAM_ROOT / "tools" / "prepare_bayonetta3.py"
+        # Upstream prepare_bayonetta3.py uses renameat2(RENAME_EXCHANGE) when --output already
+        # exists, which fails with EINVAL (Errno 22) on NTFS, exFAT, FUSE, and WSL2 /mnt/c.
+        # Move any pre-existing bayo3_gen aside first so publish() uses portable rename().
+        gen_backup = work_root / "bayo3_gen.prev"
+        if gen_backup.exists() or gen_backup.is_symlink():
+            shutil.rmtree(gen_backup, ignore_errors=True)
+        moved_prev = False
+        if gen_root.exists() or gen_root.is_symlink():
+            gen_root.rename(gen_backup)
+            moved_prev = True
+
         prep_cmd = [
             sys.executable,
             str(prep_script),
@@ -2173,7 +2184,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[bayo3-ps5] Running AArch64->C++20 static lifter: {' '.join(prep_cmd)}")
         rc = subprocess.call(prep_cmd, env=clean_env_for_upstream())
         if rc != 0:
+            if moved_prev and not gen_root.exists() and gen_backup.exists():
+                gen_backup.rename(gen_root)
             return rc
+        if moved_prev and gen_backup.exists():
+            shutil.rmtree(gen_backup, ignore_errors=True)
 
     ninja_file, objs = generate_ninja_build(sdk, work_root, gen_root, runtime_only=False)
     print(f"[bayo3-ps5] Compiling {len(objs)} PS5 C++20/C objects via Ninja (-j {args.jobs})...")
