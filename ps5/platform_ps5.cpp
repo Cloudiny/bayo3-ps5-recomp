@@ -951,6 +951,9 @@ int main(int /*argc*/, char ** /*argv*/) {
     /* Golden Rule §16.4: disable multi-threaded background RADV pipeline prewarm workers on PS5 */
     setenv("NX_PIPE_PREWARM", "0", 0);
     setenv("NX_PIPE_THREADS", "0", 0);
+    /* Avoid busy-spin copy-behind / excessive copy helper threads starving PS5's 7 app cores */
+    setenv("NX_COPY_BEHIND", "0", 0);
+    setenv("NX_COPY_THREADS", "2", 0);
 
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
