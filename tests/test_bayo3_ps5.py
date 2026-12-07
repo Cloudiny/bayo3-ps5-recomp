@@ -175,6 +175,15 @@ def test_movie_ps5_rule_of_five_and_single_threaded_vp9() -> None:
 def test_hud_menu_has_cloudiny_github_credit() -> None:
     src = (PROJECT_ROOT / "ps5" / "hud_menu_ps5.cpp").read_text(encoding="utf-8")
     assert "GITHUB.COM/CLOUDINY" in src
+    assert "bayo3_ps5_boot_toast" in src
+    assert "PS5 PORT // GITHUB.COM/CLOUDINY" in src
+
+    blend_src = (PROJECT_ROOT / "ps5" / "panel_blend_ps5.cpp").read_text(encoding="utf-8")
+    assert "ps5_panel_alpha_blend_slot" in blend_src
+    assert "ps5_panel_release_slot" in blend_src
+
+    build_src = (PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py").read_text(encoding="utf-8")
+    assert "boot_toast_record" in build_src
 
 
 def test_ps5_throughput_defaults_and_live_fps_mode() -> None:

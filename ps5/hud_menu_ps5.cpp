@@ -1161,3 +1161,123 @@ bool settings_panel_open() {
 extern "C" int bayo3_ps5_hud_position(void) {
     return nx::plat::g_ps5_hud_pos.load(std::memory_order_acquire);
 }
+
+namespace nx::plat {
+namespace {
+
+constexpr double kBootToastHoldSec = 3.5;
+constexpr double kBootToastTotalSec = 4.5;
+constexpr uint32_t kBootToastW = 368;
+constexpr uint32_t kBootToastH = 34;
+
+std::mutex g_toast_mtx;
+bool g_toast_done = false;
+uint64_t g_toast_start_tsc = 0;
+uint64_t g_toast_version = 0;
+uint32_t g_toast_last_step = 0;
+std::vector<uint8_t> g_toast_rgba;
+
+inline Rgba scale_rgba_alpha(Rgba c, float alpha_scale) {
+    c.a = static_cast<uint8_t>(std::clamp(c.a * alpha_scale, 0.0f, 255.0f));
+    return c;
+}
+
+void render_boot_toast_locked(float alpha_scale) {
+    const uint32_t W = kBootToastW;
+    const uint32_t H = kBootToastH;
+    g_toast_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
+
+    const float cx = W * 0.5f;
+    const float cy = H * 0.5f;
+    const float hw = (W - 4.0f) * 0.5f;
+    const float hh = (H - 4.0f) * 0.5f;
+    const float ch = 8.0f;
+
+    for (uint32_t y = 0; y < H; ++y) {
+        const float ty = static_cast<float>(y) / static_cast<float>(H);
+        for (uint32_t x = 0; x < W; ++x) {
+            const float px = x + 0.5f;
+            const float py = y + 0.5f;
+            const float d = sd_chamfer_box(px, py, cx, cy, hw, hh, ch);
+            if (d > 2.2f) continue;
+            if (d > 0.0f) {
+                float aura = std::exp(-d * 1.15f) * 0.30f * alpha_scale;
+                add_glow_px(g_toast_rgba, W, H, static_cast<int>(x), static_cast<int>(y), kVioletCore, aura);
+            }
+            float cov = clamp01(0.5f - d);
+            if (cov > 0.0f) {
+                Rgba bg = lerp_rgba(kObsidianTop, kObsidianBot, ty);
+                bg.a = static_cast<uint8_t>(218.0f * cov * alpha_scale);
+                blend_px(g_toast_rgba, W, H, static_cast<int>(x), static_cast<int>(y), bg);
+            }
+            float bd = std::fabs(d + 0.7f) - 0.7f;
+            float bcov = clamp01(0.55f - bd);
+            if (bcov > 0.0f) {
+                float tx = static_cast<float>(x) / static_cast<float>(W);
+                Rgba edge = lerp_rgba(kVioletBright, kGoldAntique, clamp01(tx * 1.2f));
+                edge.a = static_cast<uint8_t>(215.0f * bcov * alpha_scale);
+                blend_px(g_toast_rgba, W, H, static_cast<int>(x), static_cast<int>(y), edge);
+            }
+        }
+    }
+
+    draw_diamond(g_toast_rgba, W, H, 16.0f, cy, 4.2f,
+                 scale_rgba_alpha(kGoldBright, alpha_scale),
+                 scale_rgba_alpha(kMagentaGlow, alpha_scale));
+    const char *label = "PS5 PORT // GITHUB.COM/CLOUDINY";
+    draw_text_f(g_toast_rgba, W, H, 29, 12, 1.5f, label,
+                scale_rgba_alpha(kStarlight, alpha_scale), 2, true);
+    ++g_toast_version;
+}
+
+}  // namespace
+}  // namespace nx::plat
+
+extern "C" const uint8_t *bayo3_ps5_boot_toast(uint32_t *out_w, uint32_t *out_h, uint64_t *out_version) {
+    std::lock_guard<std::mutex> lk(nx::plat::g_toast_mtx);
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (out_version) *out_version = 0;
+    if (nx::plat::g_toast_done) {
+        return nullptr;
+    }
+    if (nx::plat::settings_panel_open()) {
+        return nullptr;
+    }
+
+    uint64_t freq = nx::plat::g_tsc_freq_cached;
+    if (freq == 0) {
+        freq = sceKernelGetTscFrequency();
+        if (freq == 0) freq = 1000000000ULL;
+    }
+    const uint64_t now = sceKernelReadTsc();
+    if (nx::plat::g_toast_start_tsc == 0) {
+        nx::plat::g_toast_start_tsc = now;
+    }
+    const double elapsed = (now >= nx::plat::g_toast_start_tsc)
+                               ? (static_cast<double>(now - nx::plat::g_toast_start_tsc) / static_cast<double>(freq))
+                               : 0.0;
+    if (elapsed >= nx::plat::kBootToastTotalSec) {
+        nx::plat::g_toast_done = true;
+        std::vector<uint8_t>().swap(nx::plat::g_toast_rgba);
+        return nullptr;
+    }
+
+    float alpha = 1.0f;
+    uint32_t step = 1u;
+    if (elapsed > nx::plat::kBootToastHoldSec) {
+        const float t = static_cast<float>((elapsed - nx::plat::kBootToastHoldSec) /
+                                           (nx::plat::kBootToastTotalSec - nx::plat::kBootToastHoldSec));
+        alpha = nx::plat::clamp01(1.0f - t);
+        step = static_cast<uint32_t>(std::clamp(t * 30.0f, 1.0f, 30.0f)) + 1u;
+    }
+    if (nx::plat::g_toast_rgba.empty() || step != nx::plat::g_toast_last_step) {
+        nx::plat::g_toast_last_step = step;
+        nx::plat::render_boot_toast_locked(alpha);
+    }
+
+    if (out_w) *out_w = nx::plat::kBootToastW;
+    if (out_h) *out_h = nx::plat::kBootToastH;
+    if (out_version) *out_version = nx::plat::g_toast_version;
+    return nx::plat::g_toast_rgba.data();
+}

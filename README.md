@@ -22,7 +22,7 @@ Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-plat
 - **4-Page Umbran Builder (`△ / □ / ○ / ✕`) + GameBanana `○ Mods`:**
   - `△` **Build & Shaders:** Decrypted dump selector, resolution/FPS/HUD presets, offline SPIR-V translation, ShadowMountPlus `.ffpkg` packer (dynamic UFS2 `-i` inodes).
   - `□` **PS5 Layout & Art:** Custom cover/logo 4K `BC7_UNORM` DDS generator (`pic0.dds` / `pic1.dds` + `icon0.png`) and live `/app0` / `/data` folder tree preview.
-  - `○` **Mods (GameBanana ID `16474`):** Browse, inspect screenshot carousel, validate/filter non-RomFS mods, stage cleanly to `<mod>/romfs/`, and push or remove mods over FTP.
+  - `○` **Mods (GameBanana ID `17404`):** Browse, inspect screenshot carousel, validate/filter non-RomFS mods, stage cleanly to `<mod>/romfs/`, and push or remove mods over FTP.
   - `✕` **Deploy to PS5:** Passive FTP upload across `/mnt/ext1`, `/data`, `/mnt/ext0`, and `/mnt/usb0` with strict save protection locking `user/save*`, `users.txt`, and `saves/`.
 
 ---

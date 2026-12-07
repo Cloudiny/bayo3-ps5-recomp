@@ -1,4 +1,4 @@
-# bayo3-ps5-recomp — Tests for GameBanana ID 16474 browser, safety filters, and RomFS staging.
+# bayo3-ps5-recomp — Tests for GameBanana ID 17404 browser, safety filters, and RomFS staging.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify GameBanana API v11 parsing, ExeFS/ReShade/Zip Slip blocking, and RomFS layout."""
 
@@ -23,6 +23,7 @@ def test_fetch_mods_and_detail_parse_gamebanana_v11() -> None:
                 "_aSubmitter": {"_sName": "WitchModder"},
                 "_aRootCategory": {"_sName": "Skins"},
                 "_nDownloadCount": 4200,
+                "_nViewCount": 9876,
                 "_nLikeCount": 310,
                 "_sProfileUrl": "https://gamebanana.com/mods/500001",
                 "_aPreviewMedia": {
@@ -59,14 +60,23 @@ def test_fetch_mods_and_detail_parse_gamebanana_v11() -> None:
         ],
     }
 
-    with mock.patch("builder.gamebanana._http_get_json", return_value=index_payload) as mock_idx:
+    with mock.patch("builder.gamebanana._http_get_json", return_value=index_payload) as mock_subfeed:
+        browse_mods = gamebanana.fetch_mods(sort="default")
+    assert gamebanana.DEFAULT_GAMEBANANA_GAME_ID == 17404
+    assert "Game/17404/Subfeed" in mock_subfeed.call_args[0][0]
+    assert "_sSort=default" in mock_subfeed.call_args[0][0]
+    assert len(browse_mods) == 1
+    assert browse_mods[0].mod_id == 500001
+    assert browse_mods[0].views == 9876
+    assert browse_mods[0].thumb_url == "https://images.gamebanana.com/img/ss/mods/thumb_530.jpg"
+
+    with mock.patch("builder.gamebanana._http_get_json", return_value=index_payload) as mock_search:
         mods = gamebanana.fetch_mods(search="Umbra")
-    assert gamebanana.DEFAULT_GAMEBANANA_GAME_ID == 16474
-    assert "Generic_Game" in mock_idx.call_args[0][0]
-    assert "16474" in mock_idx.call_args[0][0]
+    assert "Util/Search/Results" in mock_search.call_args[0][0]
+    assert "_idGameRow=17404" in mock_search.call_args[0][0]
     assert len(mods) == 1
     assert mods[0].mod_id == 500001
-    assert mods[0].thumb_url == "https://images.gamebanana.com/img/ss/mods/thumb_530.jpg"
+    assert mods[0].views == 9876
 
     with mock.patch("builder.gamebanana._http_get_json", return_value=detail_payload):
         detail = gamebanana.fetch_mod_detail(500001)

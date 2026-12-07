@@ -65,6 +65,7 @@ from builder.gamebanana import (
     fetch_image_bytes,
     fetch_mod_detail,
     fetch_mods,
+    stage_unpacked_mod_tree,
 )
 
 ASSETS_DIR = PROJECT_ROOT / "builder" / "assets"
@@ -75,10 +76,10 @@ FORBIDDEN_ENCRYPTED_EXTS = (".xci", ".nsp")
 
 # Bayonetta 3 Umbran Triple-Moon Obsidian / Amethyst / Moonlit Gold palette
 THEME_QSS = """
-QMainWindow, QDialog {
+QMainWindow, QDialog, QWidget#MainSurface {
     background-color: #0c0814;
     color: #f2ecf9;
-    font-family: "Inter", "Noto Sans", "Segoe UI", sans-serif;
+    font-family: "Noto Sans", "Inter", "Segoe UI", "DejaVu Sans", sans-serif;
     font-size: 13px;
 }
 QWidget#Sidebar {
@@ -109,32 +110,30 @@ QPushButton#LangBtn {
     color: #a99bbc;
     border: none;
     border-radius: 6px;
-    padding: 6px 10px;
+    padding: 5px 8px;
     font-weight: 700;
-    font-size: 12px;
+    font-size: 11.5px;
 }
 QPushButton#LangBtn[active="true"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6f2dbd, stop:1 #c77dff);
     color: #08050e;
 }
-QPushButton#NavCard {
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    text-align: left;
-    padding: 10px 12px;
+QPushButton#SubTab {
+    background-color: #140d21;
     color: #a99bbc;
-    font-weight: 600;
+    border: 1px solid #352152;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-weight: 700;
+    font-size: 12px;
 }
-QPushButton#NavCard:hover {
-    background-color: #1c112e;
-    border: 1px solid #442a69;
+QPushButton#SubTab:hover {
+    border-color: #9d4edd;
     color: #f2ecf9;
 }
-QPushButton#NavCard[active="true"] {
+QPushButton#SubTab[active="true"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3a1c5e, stop:1 #221038);
     border: 1px solid #d9a441;
-    border-left: 3px solid #c77dff;
     color: #f5d380;
 }
 QFrame#StatusCard {
@@ -146,8 +145,8 @@ QPushButton#GithubLink {
     background: transparent;
     border: none;
     color: #84749c;
-    font-size: 11px;
-    font-weight: 500;
+    font-size: 10.5px;
+    font-weight: 600;
     padding: 4px 2px;
     text-align: center;
 }
@@ -295,7 +294,27 @@ QPlainTextEdit#LogBox, QPlainTextEdit#TreeBox, QListWidget#ModList {
     font-size: 11.5px;
     padding: 8px;
 }
-QScrollArea { border: none; background: transparent; }
+QScrollArea, QWidget#qt_scrollarea_viewport, QWidget#ModsGridHost, QWidget#ScrollPage {
+    border: none;
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: #0c0814;
+    width: 8px;
+    border-radius: 4px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #442a69;
+    border-radius: 4px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #9d4edd;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
 """
 
 PORT_STYLESHEET = THEME_QSS
@@ -368,17 +387,20 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "p3_mods_eyebrow": f"GAMEBANANA COMMUNITY MODS · GAME ID {DEFAULT_GAMEBANANA_GAME_ID}",
         "p3_mods_title": "Mods (GameBanana RomFS)",
         "p3_mods_desc": "Browse, preview screenshots, download & install RomFS mods into <data_root>/mods/<mod>/romfs/. ExeFS/DLL/ReShade mods are blocked automatically.",
+        "tab_mods_browse": "Explore GameBanana",
+        "tab_mods_local": "Local && PS5 Mods",
         "ph_mod_search": "Search Bayonetta 3 mods on GameBanana...",
-        "btn_mod_search": "Search / Load",
+        "btn_mod_search": "Search",
         "lbl_mod_sort": "Sort",
         "btn_mod_gallery": "Gallery",
-        "btn_mod_stage": "Download & Stage Local",
-        "btn_mod_ftp": "Install to PS5 (FTP)",
+        "btn_mod_stage": "Stage Local",
+        "btn_mod_ftp": "Install to PS5",
+        "btn_stage_local_mod": "Stage Folder...",
         "lbl_installed_local": "Local Staged Mods (mods/)",
         "lbl_installed_ps5": "PS5 Installed Mods (FTP)",
-        "btn_ps5_refresh_mods": "Refresh PS5 Mods",
-        "btn_ps5_sync_local": "Push Selected Local -> PS5",
-        "btn_ps5_delete_mod": "Remove from PS5",
+        "btn_ps5_refresh_mods": "Refresh PS5",
+        "btn_ps5_sync_local": "Push to PS5",
+        "btn_ps5_delete_mod": "Remove Mod",
         "mod_select_hint": "Select any mod card on the left to inspect screenshots, description, and files.",
         # Page 4: Deploy
         "p4_eyebrow": "SAFE DEPLOYMENT · FTPSRV",
@@ -396,9 +418,9 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         ),
         # Bottom bar
         "btn_verify": "Verify Kit",
-        "btn_ftp_only": "FTP Upload Only",
+        "btn_ftp_only": "FTP Only",
         "btn_build": "Build PS5",
-        "btn_build_deploy": "Build + Deploy to PS5",
+        "btn_build_deploy": "Build + Deploy",
         "log_ready": f"[{DATA_SLUG}] {APP_NAME} v{__version__} ready ({TITLE_ID}). Select your decrypted game folder or browse ○ Mods.",
         "err_no_game": "Select a decrypted game folder (ExeFS + RomFS) or decrypted archive first.",
         "err_decrypted_only": "Encrypted .xci / .nsp files and prod.keys are not accepted. Provide a decrypted extracted folder or archive.",
@@ -472,17 +494,20 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "p3_mods_eyebrow": f"MODS COMUNITARIOS GAMEBANANA · GAME ID {DEFAULT_GAMEBANANA_GAME_ID}",
         "p3_mods_title": "Mods (GameBanana RomFS)",
         "p3_mods_desc": "Explora, revisa capturas, descarga e instala mods RomFS en <data_root>/mods/<mod>/romfs/. Se bloquean mods ExeFS/DLL/ReShade.",
+        "tab_mods_browse": "Explorar GameBanana",
+        "tab_mods_local": "Mods Locales && PS5",
         "ph_mod_search": "Buscar mods de Bayonetta 3 en GameBanana...",
-        "btn_mod_search": "Buscar / Cargar",
+        "btn_mod_search": "Buscar",
         "lbl_mod_sort": "Ordenar",
         "btn_mod_gallery": "Ver Galería",
-        "btn_mod_stage": "Descargar y Preparar Local",
-        "btn_mod_ftp": "Instalar en PS5 (FTP)",
+        "btn_mod_stage": "Preparar Local",
+        "btn_mod_ftp": "Instalar en PS5",
+        "btn_stage_local_mod": "Añadir Carpeta...",
         "lbl_installed_local": "Mods Locales Preparados (mods/)",
         "lbl_installed_ps5": "Mods en PS5 (FTP)",
-        "btn_ps5_refresh_mods": "Actualizar Lista PS5",
-        "btn_ps5_sync_local": "Subir Seleccionado -> PS5",
-        "btn_ps5_delete_mod": "Eliminar de PS5",
+        "btn_ps5_refresh_mods": "Actualizar PS5",
+        "btn_ps5_sync_local": "Subir a PS5",
+        "btn_ps5_delete_mod": "Eliminar Mod",
         "mod_select_hint": "Haz clic en un mod de la cuadrícula para ver sus capturas, descripción y archivos.",
         # Page 4: Deploy
         "p4_eyebrow": "DESPLIEGUE SEGURO · FTPSRV",
@@ -500,9 +525,9 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         ),
         # Bottom bar
         "btn_verify": "Verificar Kit",
-        "btn_ftp_only": "Solo Subir FTP",
+        "btn_ftp_only": "Solo FTP",
         "btn_build": "Compilar PS5",
-        "btn_build_deploy": "Compilar + Subir a PS5",
+        "btn_build_deploy": "Compilar + Subir",
         "log_ready": f"[{DATA_SLUG}] {APP_NAME} v{__version__} listo ({TITLE_ID}). Elige tu carpeta desencriptada o abre ○ Mods.",
         "err_no_game": "Selecciona primero una carpeta desencriptada (ExeFS + RomFS) o archivo desencriptado.",
         "err_decrypted_only": "No se permiten archivos encriptados (.xci / .nsp) ni prod.keys. Usa una carpeta o archivo desencriptado.",
@@ -689,6 +714,117 @@ def _build_qt_classes() -> Any:
             painter.drawLine(QPointF(c + r, c - r), QPointF(c - r, c + r))
         painter.end()
         return QIcon(px)
+
+    class PSSymbolWidget(QWidget):
+        """Crisp fixed-size vector PlayStation button icon (zero clipping)."""
+
+        def __init__(self, shape: str, color: str, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self._shape = shape
+            self._color = QColor(color)
+            self.setFixedSize(22, 22)
+
+        def set_color(self, color: str) -> None:
+            self._color = QColor(color)
+            self.update()
+
+        def paintEvent(self, _ev: Any) -> None:  # noqa: N802
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pen = QPen(self._color, 2.1)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self._shape == "triangle":
+                path = QPainterPath()
+                path.moveTo(11, 3.8)
+                path.lineTo(18.5, 17.8)
+                path.lineTo(3.5, 17.8)
+                path.closeSubpath()
+                p.drawPath(path)
+            elif self._shape == "circle":
+                p.drawEllipse(QRectF(4.2, 4.2, 13.6, 13.6))
+            elif self._shape == "cross":
+                p.drawLine(QPointF(5.0, 5.0), QPointF(17.0, 17.0))
+                p.drawLine(QPointF(17.0, 5.0), QPointF(5.0, 17.0))
+            elif self._shape == "square":
+                p.drawRect(QRectF(4.5, 4.5, 13.0, 13.0))
+            p.end()
+
+    class SidebarNavItem(QFrame):
+        """Left-aligned sidebar navigation item with accent bar, PS icon, title, and subtitle."""
+
+        clicked = pyqtSignal()
+
+        def __init__(self, shape: str, accent: str, title: str = "", sub: str = "", parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self._accent = accent
+            self._active = False
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setObjectName("NavItem")
+            self.setFixedHeight(56)
+
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(0, 0, 10, 0)
+            lay.setSpacing(8)
+
+            self._bar = QFrame()
+            self._bar.setFixedWidth(3)
+            lay.addWidget(self._bar)
+
+            inner = QHBoxLayout()
+            inner.setContentsMargins(8, 8, 2, 8)
+            inner.setSpacing(10)
+            self._sym = PSSymbolWidget(shape, "#6a5b7d")
+            inner.addWidget(self._sym)
+
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            self._title = QLabel(title)
+            self._sub = QLabel(sub)
+            col.addWidget(self._title)
+            col.addWidget(self._sub)
+            inner.addLayout(col, 1)
+            lay.addLayout(inner, 1)
+            self.set_active(False)
+
+        def set_texts(self, title: str, sub: str) -> None:
+            self._title.setText(title)
+            self._sub.setText(sub)
+
+        def set_active(self, active: bool) -> None:
+            self._active = active
+            if active:
+                bg = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3a1c5e, stop:1 #221038)"
+                border = "1px solid #d9a441"
+                tcol = "#f5d380"
+                scol = "#c9b7e2"
+            else:
+                bg = "transparent"
+                border = "1px solid transparent"
+                tcol = "#c9b7e2"
+                scol = "#84749c"
+            self.setStyleSheet(f"QFrame#NavItem {{ background: {bg}; border: {border}; border-radius: 10px; }}")
+            self._bar.setStyleSheet(f"background-color: {self._accent if active else 'transparent'}; border-radius: 2px;")
+            self._sym.set_color(self._accent if active else "#6a5b7d")
+            self._title.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {tcol}; background: transparent; border: none;")
+            self._sub.setStyleSheet(f"font-size: 11px; color: {scol}; background: transparent; border: none;")
+
+        def enterEvent(self, ev: Any) -> None:  # noqa: N802
+            if not self._active:
+                self.setStyleSheet("QFrame#NavItem { background-color: #1c112e; border: 1px solid #442a69; border-radius: 10px; }")
+            super().enterEvent(ev)
+
+        def leaveEvent(self, ev: Any) -> None:  # noqa: N802
+            if not self._active:
+                self.setStyleSheet("QFrame#NavItem { background: transparent; border: 1px solid transparent; border-radius: 10px; }")
+            super().leaveEvent(ev)
+
+        def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+            if ev.button() == Qt.MouseButton.LeftButton:
+                self.clicked.emit()
+            super().mouseReleaseEvent(ev)
 
     class TaskWorker(QThread):
         progress = pyqtSignal(int, str)
@@ -935,8 +1071,10 @@ def _build_qt_classes() -> Any:
             self._selected_mod_detail: GameBananaModDetail | None = None
             self._mod_cards: dict[int, QFrame] = {}
             self._mod_thumb_labels: dict[int, QLabel] = {}
-            self._nav_buttons: list[QPushButton] = []
+            self._nav_buttons: list[SidebarNavItem] = []
+            self._mods_loaded_once = False
 
+            self.setStyleSheet(THEME_QSS)
             icon_path = ASSETS_DIR / "builder-icon.png"
             if icon_path.is_file():
                 self.setWindowIcon(QIcon(str(icon_path)))
@@ -944,6 +1082,7 @@ def _build_qt_classes() -> Any:
             self._build_ui()
             self._apply_lang()
             self._select_page(0)
+            self._select_mods_subtab(0)
             self._refresh_tree()
             self._refresh_local_mods()
             self._log(UI_STRINGS[self._lang]["log_ready"])
@@ -952,8 +1091,10 @@ def _build_qt_classes() -> Any:
                 self._open_connect_modal()
 
         def _build_ui(self) -> None:
-            self.resize(1160, 770)
+            self.resize(1220, 800)
+            self.setMinimumSize(1040, 680)
             central = QWidget()
+            central.setObjectName("MainSurface")
             self.setCentralWidget(central)
             root_lay = QHBoxLayout(central)
             root_lay.setContentsMargins(0, 0, 0, 0)
@@ -962,10 +1103,10 @@ def _build_qt_classes() -> Any:
             # ---- Sidebar ----
             sidebar = QWidget()
             sidebar.setObjectName("Sidebar")
-            sidebar.setFixedWidth(258)
+            sidebar.setFixedWidth(274)
             sb_lay = QVBoxLayout(sidebar)
-            sb_lay.setContentsMargins(16, 18, 16, 14)
-            sb_lay.setSpacing(12)
+            sb_lay.setContentsMargins(14, 16, 14, 12)
+            sb_lay.setSpacing(10)
 
             brand = QFrame()
             brand.setObjectName("BrandHeader")
@@ -999,14 +1140,18 @@ def _build_qt_classes() -> Any:
             lp_lay.addWidget(self.btn_lang_en)
             sb_lay.addWidget(lang_pill)
 
-            for idx, shape in enumerate(("triangle", "square", "circle", "cross")):
-                btn = QPushButton()
-                btn.setObjectName("NavCard")
-                btn.setIcon(make_ps_icon(shape, 20))
-                btn.setIconSize(QSize(20, 20))
-                btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
-                sb_lay.addWidget(btn)
-                self._nav_buttons.append(btn)
+            for idx, (shape, accent) in enumerate(
+                (
+                    ("triangle", "#c77dff"),
+                    ("square", "#e882b8"),
+                    ("circle", "#f66c60"),
+                    ("cross", "#70b4fc"),
+                )
+            ):
+                item = SidebarNavItem(shape, accent)
+                item.clicked.connect(lambda i=idx: self._select_page(i))
+                sb_lay.addWidget(item)
+                self._nav_buttons.append(item)
 
             sb_lay.addStretch(1)
 
@@ -1087,8 +1232,10 @@ def _build_qt_classes() -> Any:
             root_lay.addWidget(right, 1)
 
         def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
+            inner.setObjectName("ScrollPage")
             sa = QScrollArea()
             sa.setWidgetResizable(True)
+            sa.viewport().setStyleSheet("background: transparent;")
             sa.setWidget(inner)
             return sa
 
@@ -1310,30 +1457,58 @@ def _build_qt_classes() -> Any:
             lay.addWidget(self.p3m_title)
             lay.addWidget(self.p3m_desc)
 
-            # Search & Sort toolbar
+            # Sub-tabs: Explore GameBanana | Local & PS5 Mods
+            sub_bar = QHBoxLayout()
+            sub_bar.setSpacing(8)
+            self.btn_sub_browse = QPushButton()
+            self.btn_sub_browse.setObjectName("SubTab")
+            self.btn_sub_browse.clicked.connect(lambda: self._select_mods_subtab(0))
+            self.btn_sub_local = QPushButton()
+            self.btn_sub_local.setObjectName("SubTab")
+            self.btn_sub_local.clicked.connect(lambda: self._select_mods_subtab(1))
+            self.lbl_mods_count = QLabel("")
+            self.lbl_mods_count.setObjectName("CardHint")
+            sub_bar.addWidget(self.btn_sub_browse)
+            sub_bar.addWidget(self.btn_sub_local)
+            sub_bar.addSpacing(8)
+            sub_bar.addWidget(self.lbl_mods_count)
+            sub_bar.addStretch(1)
+            lay.addLayout(sub_bar)
+
+            self.mods_sub_stack = QStackedWidget()
+            lay.addWidget(self.mods_sub_stack, 1)
+
+            # ---- Sub-tab 0: Explore GameBanana ----
+            browse_w = QWidget()
+            b_lay = QVBoxLayout(browse_w)
+            b_lay.setContentsMargins(0, 2, 0, 0)
+            b_lay.setSpacing(8)
+
             bar = QHBoxLayout()
             bar.setSpacing(8)
             self.mod_search_edit = QLineEdit()
             self.mod_search_edit.returnPressed.connect(self._on_search_mods)
             self.mod_sort_combo = QComboBox()
-            self.mod_sort_combo.addItem("Most Downloaded", "Generic_MostDownloaded")
-            self.mod_sort_combo.addItem("Most Liked", "Generic_MostLiked")
-            self.mod_sort_combo.addItem("Newest", "Generic_Newest")
+            self.mod_sort_combo.addItem("Default", "default")
+            self.mod_sort_combo.addItem("Newest", "new")
+            self.mod_sort_combo.addItem("Updated", "updated")
             self.btn_mod_search = QPushButton()
             self.btn_mod_search.setObjectName("PrimaryBtn")
             self.btn_mod_search.clicked.connect(self._on_search_mods)
             bar.addWidget(self.mod_search_edit, 1)
             bar.addWidget(self.mod_sort_combo)
             bar.addWidget(self.btn_mod_search)
-            lay.addLayout(bar)
+            b_lay.addLayout(bar)
 
-            # Split view: 2-column grid on left + Inspector on right
             split = QHBoxLayout()
             split.setSpacing(12)
 
             grid_scroll = QScrollArea()
             grid_scroll.setWidgetResizable(True)
+            grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            grid_scroll.viewport().setStyleSheet("background: transparent;")
             self.mods_grid_host = QWidget()
+            self.mods_grid_host.setObjectName("ModsGridHost")
             self.mods_grid_layout = QGridLayout(self.mods_grid_host)
             self.mods_grid_layout.setContentsMargins(2, 2, 6, 2)
             self.mods_grid_layout.setSpacing(8)
@@ -1344,10 +1519,11 @@ def _build_qt_classes() -> Any:
 
             detail_card = QFrame()
             detail_card.setObjectName("Card")
-            detail_card.setMinimumWidth(315)
+            detail_card.setMinimumWidth(265)
+            detail_card.setMaximumWidth(350)
             d_lay = QVBoxLayout(detail_card)
-            d_lay.setContentsMargins(14, 12, 14, 12)
-            d_lay.setSpacing(8)
+            d_lay.setContentsMargins(12, 10, 12, 10)
+            d_lay.setSpacing(7)
 
             self.lbl_mod_title = QLabel()
             self.lbl_mod_title.setObjectName("CardTitle")
@@ -1358,7 +1534,7 @@ def _build_qt_classes() -> Any:
 
             self.lbl_mod_preview = QLabel()
             self.lbl_mod_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.lbl_mod_preview.setFixedHeight(160)
+            self.lbl_mod_preview.setFixedHeight(145)
             self.lbl_mod_preview.setStyleSheet(
                 "background: #08050e; border: 1px solid #442a69; border-radius: 8px;"
             )
@@ -1370,10 +1546,11 @@ def _build_qt_classes() -> Any:
             self.txt_mod_desc = QPlainTextEdit()
             self.txt_mod_desc.setObjectName("TreeBox")
             self.txt_mod_desc.setReadOnly(True)
-            self.txt_mod_desc.setMinimumHeight(110)
+            self.txt_mod_desc.setMinimumHeight(88)
 
             self.mod_files_combo = QComboBox()
             dl_row = QHBoxLayout()
+            dl_row.setSpacing(6)
             self.btn_mod_stage = QPushButton()
             self.btn_mod_stage.setEnabled(False)
             self.btn_mod_stage.clicked.connect(lambda: self._on_install_mod(push_ftp=False))
@@ -1381,8 +1558,8 @@ def _build_qt_classes() -> Any:
             self.btn_mod_ftp.setObjectName("PrimaryBtn")
             self.btn_mod_ftp.setEnabled(False)
             self.btn_mod_ftp.clicked.connect(lambda: self._on_install_mod(push_ftp=True))
-            dl_row.addWidget(self.btn_mod_stage)
-            dl_row.addWidget(self.btn_mod_ftp)
+            dl_row.addWidget(self.btn_mod_stage, 1)
+            dl_row.addWidget(self.btn_mod_ftp, 1)
 
             d_lay.addWidget(self.lbl_mod_title)
             d_lay.addWidget(self.lbl_mod_meta)
@@ -1392,14 +1569,15 @@ def _build_qt_classes() -> Any:
             d_lay.addWidget(self.mod_files_combo)
             d_lay.addLayout(dl_row)
             split.addWidget(detail_card, 2)
-            lay.addLayout(split, 1)
+            b_lay.addLayout(split, 1)
+            self.mods_sub_stack.addWidget(browse_w)
 
-            # Bottom row: Local + PS5 FTP installed mods manager
+            # ---- Sub-tab 1: Local & PS5 Installed Mods ----
             mgr_card = QFrame()
             mgr_card.setObjectName("Card")
             m_lay = QGridLayout(mgr_card)
-            m_lay.setContentsMargins(14, 10, 14, 10)
-            m_lay.setSpacing(8)
+            m_lay.setContentsMargins(14, 12, 14, 12)
+            m_lay.setSpacing(10)
 
             self.lbl_local_mods = QLabel()
             self.lbl_local_mods.setObjectName("FieldLabel")
@@ -1408,18 +1586,24 @@ def _build_qt_classes() -> Any:
 
             self.list_local_mods = QListWidget()
             self.list_local_mods.setObjectName("ModList")
-            self.list_local_mods.setFixedHeight(78)
+            self.list_local_mods.setMinimumHeight(200)
 
             self.list_ps5_mods = QListWidget()
             self.list_ps5_mods.setObjectName("ModList")
-            self.list_ps5_mods.setFixedHeight(78)
+            self.list_ps5_mods.setMinimumHeight(200)
 
             local_btns = QHBoxLayout()
+            local_btns.setSpacing(8)
+            self.btn_stage_local_mod = QPushButton()
+            self.btn_stage_local_mod.clicked.connect(self._on_stage_local_mod)
             self.btn_push_local_mod = QPushButton()
+            self.btn_push_local_mod.setObjectName("PrimaryBtn")
             self.btn_push_local_mod.clicked.connect(self._on_push_selected_local_mod)
+            local_btns.addWidget(self.btn_stage_local_mod)
             local_btns.addWidget(self.btn_push_local_mod)
 
             ps5_btns = QHBoxLayout()
+            ps5_btns.setSpacing(8)
             self.btn_refresh_ps5_mods = QPushButton()
             self.btn_refresh_ps5_mods.clicked.connect(self._on_refresh_ps5_mods)
             self.btn_delete_ps5_mod = QPushButton()
@@ -1433,7 +1617,7 @@ def _build_qt_classes() -> Any:
             m_lay.addWidget(self.list_ps5_mods, 1, 1)
             m_lay.addLayout(local_btns, 2, 0)
             m_lay.addLayout(ps5_btns, 2, 1)
-            lay.addWidget(mgr_card)
+            self.mods_sub_stack.addWidget(mgr_card)
             return page
 
         def _build_page_4_deploy(self) -> QWidget:
@@ -1535,14 +1719,14 @@ def _build_qt_classes() -> Any:
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
 
-            nav_texts = (
-                f"{t['nav_1_title']}\n{t['nav_1_sub']}",
-                f"{t['nav_2_title']}\n{t['nav_2_sub']}",
-                f"{t['nav_3_title']}\n{t['nav_3_sub']}",
-                f"{t['nav_4_title']}\n{t['nav_4_sub']}",
+            nav_pairs = (
+                (t["nav_1_title"], t["nav_1_sub"]),
+                (t["nav_2_title"], t["nav_2_sub"]),
+                (t["nav_3_title"], t["nav_3_sub"]),
+                (t["nav_4_title"], t["nav_4_sub"]),
             )
-            for btn, txt in zip(self._nav_buttons, nav_texts, strict=True):
-                btn.setText(txt)
+            for item, (ntitle, nsub) in zip(self._nav_buttons, nav_pairs, strict=True):
+                item.set_texts(ntitle, nsub)
 
             if self._ps5_connected:
                 ip = self.ip_edit.text().strip()
@@ -1600,11 +1784,14 @@ def _build_qt_classes() -> Any:
             self.p3m_eyebrow.setText(t["p3_mods_eyebrow"])
             self.p3m_title.setText(t["p3_mods_title"])
             self.p3m_desc.setText(t["p3_mods_desc"])
+            self.btn_sub_browse.setText(t["tab_mods_browse"])
+            self.btn_sub_local.setText(t["tab_mods_local"])
             self.mod_search_edit.setPlaceholderText(t["ph_mod_search"])
             self.btn_mod_search.setText(t["btn_mod_search"])
             self.btn_mod_gallery.setText(t["btn_mod_gallery"])
             self.btn_mod_stage.setText(t["btn_mod_stage"])
             self.btn_mod_ftp.setText(t["btn_mod_ftp"])
+            self.btn_stage_local_mod.setText(t["btn_stage_local_mod"])
             self.lbl_local_mods.setText(t["lbl_installed_local"])
             self.lbl_ps5_mods.setText(t["lbl_installed_ps5"])
             self.btn_refresh_ps5_mods.setText(t["btn_ps5_refresh_mods"])
@@ -1649,12 +1836,20 @@ def _build_qt_classes() -> Any:
 
         def _select_page(self, idx: int) -> None:
             self.stack.setCurrentIndex(idx)
-            for i, btn in enumerate(self._nav_buttons):
+            for i, item in enumerate(self._nav_buttons):
+                item.set_active(i == idx)
+            if idx == 2 and not self._mods_loaded_once and not self._is_busy():
+                self._mods_loaded_once = True
+                self._on_search_mods()
+
+        def _select_mods_subtab(self, idx: int) -> None:
+            self.mods_sub_stack.setCurrentIndex(idx)
+            for i, btn in enumerate((self.btn_sub_browse, self.btn_sub_local)):
                 btn.setProperty("active", "true" if i == idx else "false")
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
-            if idx == 2 and not self._mods_catalog and not self._is_busy():
-                self._on_search_mods()
+            if idx == 1:
+                self._refresh_local_mods()
 
         def _on_storage_changed(self, _idx: int) -> None:
             self._storage_root = normalize_storage_root(str(self.storage_combo.currentData() or "/mnt/ext1"))
@@ -1763,6 +1958,10 @@ def _build_qt_classes() -> Any:
                 self.btn_connect_sb,
                 self.btn_lang_es,
                 self.btn_lang_en,
+                self.btn_stage_local_mod,
+                self.btn_push_local_mod,
+                self.btn_refresh_ps5_mods,
+                self.btn_delete_ps5_mod,
             ):
                 b.setEnabled(not busy)
             self.stack.setEnabled(not busy)
@@ -1847,11 +2046,27 @@ def _build_qt_classes() -> Any:
                     it.setData(Qt.ItemDataRole.UserRole, str(entry))
                     self.list_local_mods.addItem(it)
 
+        def _on_stage_local_mod(self) -> None:
+            if self._is_busy():
+                return
+            folder = QFileDialog.getExistingDirectory(self, UI_STRINGS[self._lang]["btn_stage_local_mod"])
+            if not folder:
+                return
+            src = Path(folder)
+            try:
+                staged = stage_unpacked_mod_tree(src, self._local_mods_dir(), mod_name=src.name)
+                self._refresh_local_mods()
+                self._log(f"[mods] Staged local RomFS mod -> {staged}")
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"[err] {exc}")
+                QMessageBox.warning(self, TITLE_ID, str(exc))
+
         def _on_search_mods(self) -> None:
             if self._is_busy():
                 return
+            self._mods_loaded_once = True
             query = self.mod_search_edit.text().strip()
-            sort = str(self.mod_sort_combo.currentData() or "Generic_MostDownloaded")
+            sort = str(self.mod_sort_combo.currentData() or "default")
             self._set_busy(True, label="GameBanana...")
 
             def _do_search(emit: Callable[[int, str], None]) -> list[GameBananaMod]:
@@ -1875,6 +2090,7 @@ def _build_qt_classes() -> Any:
         def _on_mods_loaded(self, mods: list[GameBananaMod]) -> None:
             self._set_busy(False)
             self._mods_catalog = list(mods)
+            self.lbl_mods_count.setText(f"{len(mods)} mod(s)")
             self._populate_mods_grid(self._mods_catalog)
 
         def _populate_mods_grid(self, mods: list[GameBananaMod]) -> None:
@@ -1905,7 +2121,8 @@ def _build_qt_classes() -> Any:
                 title_lbl = QLabel(mod.name)
                 title_lbl.setObjectName("FieldLabel")
                 title_lbl.setWordWrap(True)
-                meta_lbl = QLabel(f"{mod.submitter or 'Author'} · {mod.downloads:,} DL · {mod.likes} ★")
+                stat_str = f"{mod.downloads:,} DL" if mod.downloads > 0 else f"{mod.views:,} views"
+                meta_lbl = QLabel(f"{mod.submitter or 'Author'} · {stat_str} · {mod.likes} ★")
                 meta_lbl.setObjectName("CardHint")
                 btn_pick = QPushButton("Preview" if self._lang == "en" else "Ver")
                 btn_pick.clicked.connect(lambda _checked=False, mid=mod.mod_id: self._select_mod(mid))
@@ -2365,9 +2582,12 @@ def launch_gui(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-modal", action="store_true", help="Skip startup PS5 FTP modal")
     args, qt_args = parser.parse_known_args(argv)
 
+    from PyQt6.QtGui import QFont  # noqa: PLC0415
     from PyQt6.QtWidgets import QApplication  # noqa: PLC0415
 
     app = QApplication([sys.argv[0], *qt_args])
+    app.setStyle("Fusion")
+    app.setFont(QFont("Noto Sans", 10))
     win_cls = _build_qt_classes()
     win = win_cls(lang=args.lang, show_connect_modal=not args.no_modal)
     win.show()

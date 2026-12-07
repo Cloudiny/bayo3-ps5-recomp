@@ -19,6 +19,15 @@ using namespace nx::vk;
 
 namespace {
 
+struct PanelSlot {
+    VkImage img = VK_NULL_HANDLE;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+};
+
 struct PanelBlendState {
     bool ready = false;
     bool failed = false;
@@ -34,13 +43,7 @@ struct PanelBlendState {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkDescriptorSet dset = VK_NULL_HANDLE;
-
-    VkImage panel_img = VK_NULL_HANDLE;
-    VkFormat panel_fmt = VK_FORMAT_UNDEFINED;
-    uint32_t panel_w = 0;
-    uint32_t panel_h = 0;
-    VkImageView panel_view = VK_NULL_HANDLE;
+    PanelSlot slots[2]{};
 
     std::vector<VkImage> sc_imgs;
     std::vector<VkImageView> sc_views;
@@ -64,8 +67,10 @@ void destroy_all() {
     if (!g_pb.dev) return;
     VkDevice d = g_pb.dev;
     destroy_sc_targets();
-    if (g_pb.panel_view) p_vkDestroyImageView(d, g_pb.panel_view, nullptr), g_pb.panel_view = VK_NULL_HANDLE;
-    g_pb.panel_img = VK_NULL_HANDLE;
+    for (auto &slot : g_pb.slots) {
+        if (slot.view) p_vkDestroyImageView(d, slot.view, nullptr);
+        slot = PanelSlot{};
+    }
     if (g_pb.pipe) p_vkDestroyPipeline(d, g_pb.pipe, nullptr), g_pb.pipe = VK_NULL_HANDLE;
     if (g_pb.vs) p_vkDestroyShaderModule(d, g_pb.vs, nullptr), g_pb.vs = VK_NULL_HANDLE;
     if (g_pb.fs) p_vkDestroyShaderModule(d, g_pb.fs, nullptr), g_pb.fs = VK_NULL_HANDLE;
@@ -74,7 +79,6 @@ void destroy_all() {
     if (g_pb.dsl) p_vkDestroyDescriptorSetLayout(d, g_pb.dsl, nullptr), g_pb.dsl = VK_NULL_HANDLE;
     if (g_pb.sampler) p_vkDestroySampler(d, g_pb.sampler, nullptr), g_pb.sampler = VK_NULL_HANDLE;
     if (g_pb.rp) p_vkDestroyRenderPass(d, g_pb.rp, nullptr), g_pb.rp = VK_NULL_HANDLE;
-    g_pb.dset = VK_NULL_HANDLE;
     g_pb.ready = false;
 }
 
@@ -209,9 +213,9 @@ bool ensure_pipeline(VkDevice dev, VkFormat sc_fmt) {
         return false;
     }
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1;
+    dpci.maxSets = 2;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &ps;
     if (p_vkCreateDescriptorPool(dev, &dpci, nullptr, &g_pb.dpool) != VK_SUCCESS) {
@@ -220,15 +224,19 @@ bool ensure_pipeline(VkDevice dev, VkFormat sc_fmt) {
         return false;
     }
 
+    VkDescriptorSetLayout dsls[2] = {g_pb.dsl, g_pb.dsl};
+    VkDescriptorSet dsets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = g_pb.dpool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &g_pb.dsl;
-    if (p_vkAllocateDescriptorSets(dev, &dsai, &g_pb.dset) != VK_SUCCESS) {
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = dsls;
+    if (p_vkAllocateDescriptorSets(dev, &dsai, dsets) != VK_SUCCESS) {
         destroy_all();
         g_pb.failed = true;
         return false;
     }
+    g_pb.slots[0].dset = dsets[0];
+    g_pb.slots[1].dset = dsets[1];
 
     g_pb.ready = true;
     return true;
@@ -270,32 +278,33 @@ VkFramebuffer find_or_make_fb(VkImage dst_img, VkFormat sc_fmt, VkExtent2D ext) 
 
 }  // namespace
 
-bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,
-                           VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,
-                           int32_t x, int32_t y, int32_t bw, int32_t bh) {
+bool ps5_panel_alpha_blend_slot(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,
+                                VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,
+                                int32_t x, int32_t y, int32_t bw, int32_t bh, int slot_idx) {
     if (g_pb.failed || !dev || !cb || !dst_img || !panel_img || bw <= 0 || bh <= 0) return false;
+    if (slot_idx < 0 || slot_idx > 1) return false;
     if (!ensure_pipeline(dev, sc_fmt)) return false;
 
-    if (g_pb.panel_img != panel_img || g_pb.panel_fmt != panel_fmt ||
-        g_pb.panel_w != panel_w || g_pb.panel_h != panel_h) {
-        if (g_pb.panel_view) {
+    PanelSlot &slot = g_pb.slots[slot_idx];
+    if (slot.img != panel_img || slot.fmt != panel_fmt || slot.w != panel_w || slot.h != panel_h) {
+        if (slot.view) {
             p_vkDeviceWaitIdle(dev);
-            p_vkDestroyImageView(dev, g_pb.panel_view, nullptr);
-            g_pb.panel_view = VK_NULL_HANDLE;
+            p_vkDestroyImageView(dev, slot.view, nullptr);
+            slot.view = VK_NULL_HANDLE;
         }
         VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         ivci.image = panel_img;
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ivci.format = panel_fmt;
         ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (p_vkCreateImageView(dev, &ivci, nullptr, &g_pb.panel_view) != VK_SUCCESS) return false;
-        g_pb.panel_img = panel_img;
-        g_pb.panel_fmt = panel_fmt;
-        g_pb.panel_w = panel_w;
-        g_pb.panel_h = panel_h;
+        if (p_vkCreateImageView(dev, &ivci, nullptr, &slot.view) != VK_SUCCESS) return false;
+        slot.img = panel_img;
+        slot.fmt = panel_fmt;
+        slot.w = panel_w;
+        slot.h = panel_h;
 
-        VkDescriptorImageInfo di{g_pb.sampler, g_pb.panel_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_pb.dset, 0, 0, 1,
+        VkDescriptorImageInfo di{g_pb.sampler, slot.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, slot.dset, 0, 0, 1,
                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr};
         p_vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
     }
@@ -335,7 +344,7 @@ bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, Vk
     p_vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
     p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pb.pipe);
-    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pb.pl, 0, 1, &g_pb.dset, 0, nullptr);
+    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pb.pl, 0, 1, &slot.dset, 0, nullptr);
     VkViewport vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(bw), static_cast<float>(bh), 0.0f, 1.0f};
     VkRect2D sc{{x < 0 ? 0 : x, y < 0 ? 0 : y}, {static_cast<uint32_t>(bw), static_cast<uint32_t>(bh)}};
     p_vkCmdSetViewport(cb, 0, 1, &vp);
@@ -358,6 +367,27 @@ bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, Vk
     p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            0, 0, nullptr, 0, nullptr, 1, &restore);
     return true;
+}
+
+void ps5_panel_release_slot(int slot_idx) {
+    if (!g_pb.dev || slot_idx < 0 || slot_idx > 1) return;
+    PanelSlot &slot = g_pb.slots[slot_idx];
+    if (slot.view) {
+        p_vkDeviceWaitIdle(g_pb.dev);
+        p_vkDestroyImageView(g_pb.dev, slot.view, nullptr);
+        slot.view = VK_NULL_HANDLE;
+    }
+    slot.img = VK_NULL_HANDLE;
+    slot.fmt = VK_FORMAT_UNDEFINED;
+    slot.w = 0;
+    slot.h = 0;
+}
+
+bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,
+                           VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,
+                           int32_t x, int32_t y, int32_t bw, int32_t bh) {
+    return ps5_panel_alpha_blend_slot(dev, cb, dst_img, sc_fmt, sc_ext,
+                                      panel_img, panel_fmt, panel_w, panel_h, x, y, bw, bh, 0);
 }
 
 }  // namespace nx::nvn

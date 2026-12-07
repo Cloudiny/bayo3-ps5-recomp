@@ -1590,9 +1590,113 @@ __asm__(
         "    }",
         1,
     )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "    if (shown_version != version)\n"
+        "        log(\"nvn/vk: settings panel %ux%u shown at %d,%d as %dx%d on %ux%u (picture %llu)\", w, h, x, y, bw, bh,\n"
+        "            g_sc_extent.width, g_sc_extent.height, (unsigned long long)version), shown_version = version;\n"
+        "}",
+        "    if (shown_version != version)\n"
+        "        log(\"nvn/vk: settings panel %ux%u shown at %d,%d as %dx%d on %ux%u (picture %llu)\", w, h, x, y, bw, bh,\n"
+        "            g_sc_extent.width, g_sc_extent.height, (unsigned long long)version), shown_version = version;\n"
+        "}\n\n"
+        "namespace {\n"
+        "GpuImage g_toast;\n"
+        "uint64_t g_toast_uploaded = 0;\n"
+        "bool g_toast_ever_shown = false;\n"
+        "bool g_toast_retired = false;\n"
+        "}  // namespace\n\n"
+        "static void boot_toast_record(VkCommandBuffer cb, GpuImage& dst) {\n"
+        "#if defined(__PROSPERO__)\n"
+        "    if (g_toast_retired) return;\n"
+        "    uint32_t w = 0, h = 0;\n"
+        "    uint64_t version = 0;\n"
+        "    const uint8_t* px = bayo3_ps5_boot_toast(&w, &h, &version);\n"
+        "    if (!px || !w || !h) {\n"
+        "        if (g_toast_ever_shown && !plat::settings_panel_open() && g_toast.image) {\n"
+        "            p_vkDeviceWaitIdle(g_device);\n"
+        "            ps5_panel_release_slot(1);\n"
+        "            p_vkDestroyImage(g_device, g_toast.image, nullptr);\n"
+        "            p_vkFreeMemory(g_device, g_toast.memory, nullptr);\n"
+        "            g_toast = GpuImage{};\n"
+        "            g_toast_retired = true;\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "    g_toast_ever_shown = true;\n"
+        "    const bool srgb = g_sc_format == VK_FORMAT_B8G8R8A8_SRGB || g_sc_format == VK_FORMAT_R8G8B8A8_SRGB;\n"
+        "    const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;\n"
+        "    if (g_toast.image && (g_toast.width != w || g_toast.height != h || g_toast.format != format)) {\n"
+        "        p_vkDeviceWaitIdle(g_device);\n"
+        "        ps5_panel_release_slot(1);\n"
+        "        p_vkDestroyImage(g_device, g_toast.image, nullptr);\n"
+        "        p_vkFreeMemory(g_device, g_toast.memory, nullptr);\n"
+        "        g_toast = GpuImage{};\n"
+        "    }\n"
+        "    if (!g_toast.image) {\n"
+        "        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};\n"
+        "        ci.imageType = VK_IMAGE_TYPE_2D, ci.format = format, ci.extent = {w, h, 1};\n"
+        "        ci.mipLevels = ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;\n"
+        "        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;\n"
+        "        if (p_vkCreateImage(g_device, &ci, nullptr, &g_toast.image) != VK_SUCCESS) return;\n"
+        "        VkMemoryRequirements req{};\n"
+        "        p_vkGetImageMemoryRequirements(g_device, g_toast.image, &req);\n"
+        "        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};\n"
+        "        ai.allocationSize = req.size, ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);\n"
+        "        if (p_vkAllocateMemory(g_device, &ai, nullptr, &g_toast.memory) != VK_SUCCESS) {\n"
+        "            p_vkDestroyImage(g_device, g_toast.image, nullptr);\n"
+        "            g_toast = GpuImage{};\n"
+        "            return;\n"
+        "        }\n"
+        "        p_vkBindImageMemory(g_device, g_toast.image, g_toast.memory, 0);\n"
+        "        g_toast.width = w, g_toast.height = h, g_toast.format = format;\n"
+        "        g_toast_uploaded = 0;\n"
+        "    }\n"
+        "    if (g_toast_uploaded != version) {\n"
+        "        const uint64_t bytes = uint64_t(w) * h * 4;\n"
+        "        Upload u = staging_alloc(bytes);\n"
+        "        if (!u.ptr) return;\n"
+        "        std::memcpy(u.ptr, px, bytes);\n"
+        "        transition(cb, g_toast, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);\n"
+        "        VkBufferImageCopy r{};\n"
+        "        r.bufferOffset = u.offset;\n"
+        "        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};\n"
+        "        r.imageExtent = {w, h, 1};\n"
+        "        p_vkCmdCopyBufferToImage(cb, u.buffer, g_toast.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);\n"
+        "        g_toast_uploaded = version;\n"
+        "    }\n"
+        "    transition(cb, g_toast, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);\n"
+        "    const float scale = std::min({1.0f, float(g_sc_extent.width) * 0.94f / float(w), float(g_sc_extent.height) * 0.94f / float(h)});\n"
+        "    const int32_t bw = int32_t(float(w) * scale), bh = int32_t(float(h) * scale);\n"
+        "    int32_t x = std::max(0, int32_t(g_sc_extent.width) - bw - 28);\n"
+        "    int32_t y = std::max(0, int32_t(g_sc_extent.height) - bh - 24);\n"
+        "    if (!plat::settings_panel_open() && bayo3_ps5_hud_position() == 4) y = std::max(0, y - 56);\n"
+        "    if (!ps5_panel_alpha_blend_slot(g_device, cb, dst.image, g_sc_format, g_sc_extent,\n"
+        "                                    g_toast.image, g_toast.format, g_toast.width, g_toast.height, x, y, bw, bh, 1)) {\n"
+        "        transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);\n"
+        "        VkImageBlit blit{};\n"
+        "        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};\n"
+        "        blit.srcOffsets[1] = {int32_t(w), int32_t(h), 1};\n"
+        "        blit.dstOffsets[0] = {x, y, 0}, blit.dstOffsets[1] = {x + bw, y + bh, 1};\n"
+        "        p_vkCmdBlitImage(cb, g_toast.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,\n"
+        "                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);\n"
+        "        transition(cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);\n"
+        "    }\n"
+        "#else\n"
+        "    (void)cb; (void)dst;\n"
+        "#endif\n"
+        "}",
+        1,
+    )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "    settings_panel_record(g_cb, dst);\n",
+        "    settings_panel_record(g_cb, dst);\n"
+        "    boot_toast_record(g_cb, dst);\n",
+        1,
+    )
     fg_decl = (
         "#if defined(__PROSPERO__)\n"
         "extern \"C\" int bayo3_ps5_hud_position(void);\n"
+        "extern \"C\" const uint8_t *bayo3_ps5_boot_toast(uint32_t *out_w, uint32_t *out_h, uint64_t *out_version);\n"
         "#endif\n"
         "namespace nx::nvn {\n"
         "#if defined(__PROSPERO__)\n"
@@ -1604,6 +1708,10 @@ __asm__(
         "bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,\n"
         "                           VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,\n"
         "                           int32_t x, int32_t y, int32_t bw, int32_t bh);\n"
+        "bool ps5_panel_alpha_blend_slot(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,\n"
+        "                                VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,\n"
+        "                                int32_t x, int32_t y, int32_t bw, int32_t bh, int slot_idx);\n"
+        "void ps5_panel_release_slot(int slot_idx);\n"
         "#endif\n"
     )
     nvn_vk_patched = nvn_vk_patched.replace(
@@ -1986,6 +2094,7 @@ def emit_ps5_title_support_files(sdk_root: Path, out_dir: Path, gen_root: Path |
         "defaultLanguage": "en-US",
         "en-US": {"titleName": "Bayonetta 3"},
         "es-MX": {"titleName": "Bayonetta 3"},
+        "es-ES": {"titleName": "Bayonetta 3"},
     }
     (sce_sys_out / "param.json").write_text(json.dumps(param, indent=2) + "\n", encoding="utf-8")
 

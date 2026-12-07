@@ -23,14 +23,22 @@ from typing import Any
 from builder import APP_NAME, GAMEBANANA_GAME_ID, __version__
 
 GB_API_ROOT = "https://gamebanana.com/apiv11"
-DEFAULT_GAMEBANANA_GAME_ID = GAMEBANANA_GAME_ID or 16474
+DEFAULT_GAMEBANANA_GAME_ID = GAMEBANANA_GAME_ID or 17404
 USER_AGENT = f"{APP_NAME}/{__version__}"
 
 SORT_OPTIONS: tuple[str, ...] = (
-    "Generic_MostDownloaded",
-    "Generic_MostLiked",
-    "Generic_Newest",
+    "default",
+    "new",
+    "updated",
 )
+_SORT_ALIASES: dict[str, str] = {
+    "default": "default",
+    "new": "new",
+    "updated": "updated",
+    "generic_mostdownloaded": "default",
+    "generic_mostliked": "default",
+    "generic_newest": "new",
+}
 
 FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -101,6 +109,7 @@ class GameBananaMod:
     category: str = ""
     downloads: int = 0
     likes: int = 0
+    views: int = 0
     thumb_url: str = ""
     profile_url: str = ""
     date_updated: int = 0
@@ -186,7 +195,7 @@ def _extract_thumb_url(record: dict[str, Any]) -> str:
 def _parse_mod_record(record: dict[str, Any]) -> GameBananaMod:
     sub = record.get("_aSubmitter")
     sub_name = str(sub.get("_sName", "")) if isinstance(sub, dict) else ""
-    cat = record.get("_aRootCategory")
+    cat = record.get("_aRootCategory") or record.get("_aCategory")
     cat_name = str(cat.get("_sName", "")) if isinstance(cat, dict) else ""
     return GameBananaMod(
         mod_id=int(record.get("_idRow", 0) or 0),
@@ -195,9 +204,10 @@ def _parse_mod_record(record: dict[str, Any]) -> GameBananaMod:
         category=cat_name,
         downloads=int(record.get("_nDownloadCount", 0) or 0),
         likes=int(record.get("_nLikeCount", 0) or 0),
+        views=int(record.get("_nViewCount", 0) or 0),
         thumb_url=_extract_thumb_url(record),
         profile_url=str(record.get("_sProfileUrl", "")),
-        date_updated=int(record.get("_tsDateUpdated", 0) or 0),
+        date_updated=int(record.get("_tsDateUpdated", record.get("_tsDateModified", 0)) or 0),
     )
 
 
@@ -205,23 +215,34 @@ def fetch_mods(
     game_id: int = DEFAULT_GAMEBANANA_GAME_ID,
     *,
     search: str = "",
-    sort: str = "Generic_MostDownloaded",
+    sort: str = "default",
     page: int = 1,
     per_page: int = 24,
 ) -> list[GameBananaMod]:
-    """Query GameBanana API v11 for *game_id* mods (optional search filter & sort)."""
-    norm_sort = sort if sort in SORT_OPTIONS else "Generic_MostDownloaded"
-    params: dict[str, str] = {
-        "_aFilters[Generic_Game]": str(int(game_id)),
-        "_nPage": str(max(1, int(page))),
-        "_nPerpage": str(max(1, min(50, int(per_page)))),
-        "_sSort": norm_sort,
-    }
+    """Query GameBanana API v11 Subfeed or Search for *game_id* mods."""
+    del per_page
+    gid = int(game_id or 0)
+    if gid <= 0:
+        raise ValueError("GameBanana Game ID is not configured.")
+    norm_sort = _SORT_ALIASES.get((sort or "").strip().lower(), "default")
     clean_query = (search or "").strip()
     if clean_query:
-        params["_sName"] = clean_query
+        params: dict[str, str] = {
+            "_sModelName": "Mod",
+            "_idGameRow": str(gid),
+            "_sOrder": "best_match",
+            "_nPage": str(max(1, int(page))),
+            "_sSearchString": clean_query,
+        }
+        url = f"{GB_API_ROOT}/Util/Search/Results?{urllib.parse.urlencode(params)}"
+    else:
+        params = {
+            "_nPage": str(max(1, int(page))),
+            "_sSort": norm_sort,
+            "_csvModelInclusions": "Mod",
+        }
+        url = f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode(params)}"
 
-    url = f"{GB_API_ROOT}/Mod/Index?{urllib.parse.urlencode(params)}"
     payload = _http_get_json(url)
     records = payload.get("_aRecords", []) if isinstance(payload, dict) else []
     mods: list[GameBananaMod] = []
