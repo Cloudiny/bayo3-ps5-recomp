@@ -554,12 +554,21 @@ __asm__(
     staged_nvn_caps.write_text(nvn_caps_patched, encoding="utf-8")
     staged_nvn_map["runtime/src/nvn/nvn_caps.cpp"] = staged_nvn_caps
 
+    # Stage PS5-native movie.cpp: route cutscene decoding through ps5/movie_ps5.cpp (libavcodec.a VP9/VP8)
+    # using the clean movie_android::probe/open/Stream NV12 contract instead of POSIX fork(ffmpeg).
+    movie_src = (UPSTREAM_ROOT / "runtime/src/movie.cpp").read_text(encoding="utf-8")
+    movie_patched = movie_src.replace("defined(__ANDROID__)", "(defined(__ANDROID__) || defined(__PROSPERO__))")
+    staged_movie = stage_src / "movie.cpp"
+    staged_movie.write_text(movie_patched, encoding="utf-8")
+
     all_objs: list[Path] = []
     for rel in UPSTREAM_RUNTIME_SOURCES:
         if rel == "runtime/src/svc_opus.cpp":
             src = staged_opus
         elif rel == "runtime/src/hle_fiber.cpp":
             src = staged_fiber
+        elif rel == "runtime/src/movie.cpp":
+            src = staged_movie
         elif rel in staged_nvn_map:
             src = staged_nvn_map[rel]
         else:
@@ -622,11 +631,17 @@ def link_and_sign_fself(sdk_root: Path, work_root: Path, objs: list[Path], out_d
     linker_script = PROJECT_ROOT / "ps5" / "ps5-port.ld"
 
     cpp_libs = [
+        str(kit / "lib" / "libavcodec.a"),
+        str(kit / "lib" / "libdav1d.a"),
+        str(kit / "lib" / "libavutil.a"),
         str(sdk_lib / "libc++.a"),
         str(sdk_lib / "libc++abi.a"),
         str(kit / "lib" / "libclang_rt.builtins-x86_64.a"),
     ]
     opus_objs = sorted(str(p) for p in (kit / "obj").glob("opus_*.o"))
+
+    app_syms_map = work_root / "bayo3_app_symbols.map"
+    app_syms_map.write_text("{\n    local:\n        _Zn*;\n        _Zd*;\n        isatty;\n};\n", encoding="utf-8")
 
     link_args = (
         [
@@ -640,7 +655,8 @@ def link_and_sign_fself(sdk_root: Path, work_root: Path, objs: list[Path], out_d
         ]
         + [place(a) for a in lk["flags"]]
         + [
-            "--version-script", str(kit / "link" / "native" / "app-symbols.map"),
+            "--version-script", str(app_syms_map),
+            "--defsym=isatty=bayo3_ps5_isatty_stub",
             "--exclude-libs=ALL",
             "--gc-sections",
             "-e", "_start",
