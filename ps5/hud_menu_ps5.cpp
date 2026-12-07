@@ -510,8 +510,8 @@ struct ResOpt {
     float scale;
 };
 constexpr ResOpt kResOpts[] = {
-    {"1440P", "2560x1440", 1.33f},
     {"1080P", "1920x1080", 1.00f},
+    {"1440P", "2560x1440", 1.33f},
     {"900P", "1600x900", 0.83f},
     {"720P", "1280x720", 0.67f},
 };
@@ -523,8 +523,7 @@ struct LangOpt {
     const char *code;
 };
 constexpr LangOpt kLangOpts[] = {
-    {"ES-LA", "es-419"},
-    {"ES-ES", "es"},
+    {"ESPANOL", "es"},
     {"EN-US", "en-US"},
     {"JA-JP", "ja"},
     {"FR-FR", "fr"},
@@ -533,8 +532,8 @@ constexpr LangOpt kLangOpts[] = {
     {"KO-KR", "ko"},
     {"ZH-CN", "zh-Hans"},
 };
-constexpr int kLangCount = 9;
-int g_lang_idx = 0; /* default ES-LA */
+constexpr int kLangCount = 8;
+int g_lang_idx = 0; /* default ESPANOL ("es") */
 
 uint32_t g_prev_btns = 0;
 uint64_t g_ui_version = 1;
@@ -1027,6 +1026,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
     }
 
     if (dirty) {
+        save_ps5_ini_locked();
         render_menu_locked();
     }
     return true;

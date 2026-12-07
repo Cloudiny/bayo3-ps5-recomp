@@ -496,8 +496,18 @@ void start_thread(ThreadFn fn, void *arg, size_t stack_size) {
     _exit(code);
 }
 
+uint64_t monotonic_ns();
+
 void sleep_ns(int64_t ns) {
     if (ns <= 0) return;
+    /* PS5 sceKernelUsleep has ~1-4 ms kernel timer slack; spin with PAUSE for sub-250 us guest sync waits */
+    if (ns <= 250000) {
+        const uint64_t target = monotonic_ns() + static_cast<uint64_t>(ns);
+        while (monotonic_ns() < target) {
+            __builtin_ia32_pause();
+        }
+        return;
+    }
     uint32_t us = static_cast<uint32_t>(std::min<int64_t>(ns / 1000, 1000000));
     if (us == 0) us = 1;
     sceKernelUsleep(us);
@@ -960,16 +970,16 @@ int main(int /*argc*/, char ** /*argv*/) {
     /* Golden Rule §16.4: disable multi-threaded background RADV pipeline prewarm workers on PS5 */
     setenv("NX_PIPE_PREWARM", "0", 0);
     setenv("NX_PIPE_THREADS", "0", 0);
-    /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes off the replay thread */
+    /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes without saturating PS5's 7 app cores */
     setenv("NX_COPY_BEHIND", "2", 0);
-    setenv("NX_COPY_THREADS", "4", 0);
+    setenv("NX_COPY_THREADS", "2", 0);
     setenv("NX_DEFER_WRITEBACK", "1", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);
-    /* Native 1440p + AMD FSR 1.0 (EASU + RCAS) + 16x AF + highest model LOD on PS5 RDNA 2 GPU */
+    /* Native 1080p + AMD FSR 1.0 (EASU + RCAS) + 16x AF + highest model LOD (1440p selectable in menu) */
     std::string saved_res = nx::plat::setting("render_res");
-    setenv("NX_RENDER_RES", saved_res.empty() ? "2560x1440" : saved_res.c_str(), 0);
+    setenv("NX_RENDER_RES", saved_res.empty() ? "1920x1080" : saved_res.c_str(), 0);
     setenv("NX_FSR", "1", 0);
     setenv("NX_FSR_SHARP", "0.2", 0);
     setenv("NX_ANISO", "16", 0);
