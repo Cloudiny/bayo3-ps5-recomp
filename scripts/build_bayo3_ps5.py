@@ -571,7 +571,7 @@ __asm__(
         "    bool blended = false;\n"
         "#if defined(__PROSPERO__)\n"
         "    blended = ps5_panel_alpha_blend(g_device, cb, dst.image, g_sc_format, g_sc_extent,\n"
-        "                                    g_panel.image, g_panel.format, x, y, bw, bh);\n"
+        "                                    g_panel.image, g_panel.format, g_panel.width, g_panel.height, x, y, bw, bh);\n"
         "#endif\n"
         "    if (!blended) {\n"
         "        transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);\n"
@@ -593,7 +593,8 @@ __asm__(
         "                                    VkExtent2D sc_extent, VkImage src_img, uint32_t src_w, uint32_t src_h,\n"
         "                                    VkImageLayout src_layout, const int32_t *crop);\n"
         "bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,\n"
-        "                           VkImage panel_img, VkFormat panel_fmt, int32_t x, int32_t y, int32_t bw, int32_t bh);\n"
+        "                           VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,\n"
+        "                           int32_t x, int32_t y, int32_t bw, int32_t bh);\n"
         "#endif\n"
     )
     nvn_vk_patched = nvn_vk_patched.replace(

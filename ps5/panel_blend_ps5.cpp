@@ -38,6 +38,8 @@ struct PanelBlendState {
 
     VkImage panel_img = VK_NULL_HANDLE;
     VkFormat panel_fmt = VK_FORMAT_UNDEFINED;
+    uint32_t panel_w = 0;
+    uint32_t panel_h = 0;
     VkImageView panel_view = VK_NULL_HANDLE;
 
     std::vector<VkImage> sc_imgs;
@@ -269,12 +271,18 @@ VkFramebuffer find_or_make_fb(VkImage dst_img, VkFormat sc_fmt, VkExtent2D ext) 
 }  // namespace
 
 bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,
-                           VkImage panel_img, VkFormat panel_fmt, int32_t x, int32_t y, int32_t bw, int32_t bh) {
+                           VkImage panel_img, VkFormat panel_fmt, uint32_t panel_w, uint32_t panel_h,
+                           int32_t x, int32_t y, int32_t bw, int32_t bh) {
     if (g_pb.failed || !dev || !cb || !dst_img || !panel_img || bw <= 0 || bh <= 0) return false;
     if (!ensure_pipeline(dev, sc_fmt)) return false;
 
-    if (g_pb.panel_img != panel_img || g_pb.panel_fmt != panel_fmt) {
-        if (g_pb.panel_view) p_vkDestroyImageView(dev, g_pb.panel_view, nullptr), g_pb.panel_view = VK_NULL_HANDLE;
+    if (g_pb.panel_img != panel_img || g_pb.panel_fmt != panel_fmt ||
+        g_pb.panel_w != panel_w || g_pb.panel_h != panel_h) {
+        if (g_pb.panel_view) {
+            p_vkDeviceWaitIdle(dev);
+            p_vkDestroyImageView(dev, g_pb.panel_view, nullptr);
+            g_pb.panel_view = VK_NULL_HANDLE;
+        }
         VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         ivci.image = panel_img;
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -283,6 +291,8 @@ bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, Vk
         if (p_vkCreateImageView(dev, &ivci, nullptr, &g_pb.panel_view) != VK_SUCCESS) return false;
         g_pb.panel_img = panel_img;
         g_pb.panel_fmt = panel_fmt;
+        g_pb.panel_w = panel_w;
+        g_pb.panel_h = panel_h;
 
         VkDescriptorImageInfo di{g_pb.sampler, g_pb.panel_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, g_pb.dset, 0, 0, 1,
