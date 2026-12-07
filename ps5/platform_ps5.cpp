@@ -1007,7 +1007,7 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_EARLY_COMPLETE", "1", 0);
     setenv("NX_RECORD_COMPACT", "1", 0);
     setenv("NX_RECORD_BATCH", "1", 0);
-    setenv("NX_PRESENT_QUEUE", "4", 0);
+    setenv("NX_PRESENT_QUEUE", "3", 0);
     setenv("NX_MICRO", "1", 0);
     setenv("NX_CRASH_NVN", "0", 0);
     setenv("NX_REPLAY_CUTS", "all", 0);
@@ -1015,29 +1015,43 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_CLEARS_TRANSFER", "1", 0);
     setenv("NX_DYNAMIC_UBO", "1", 0);
     /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes across PS5's 7 app cores */
-    setenv("NX_COPY_BEHIND", "2", 0);
+    setenv("NX_COPY_BEHIND", "3", 0);
     setenv("NX_COPY_THREADS", "6", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);
-    /* Live 60/30 FPS cap & FrameGen state from bayo3.ini (60 FPS unlocked by default; switchable live in Menu) */
+    /* Live 60/30 FPS cap from bayo3.ini (60 FPS unlocked by default; FrameGen disabled) */
     {
         std::string saved_cap = nx::plat::setting("fps_cap");
-        std::string saved_fg = nx::plat::setting("frame_gen");
-        const bool fg_on = (saved_fg == "1");
-        const int cap = (fg_on || saved_cap == "30") ? 30 : 60;
+        const int cap = (saved_cap == "30") ? 30 : 60;
         nx::plat::g_ps5_fps_cap.store(cap, std::memory_order_release);
-        nx::plat::g_ps5_framegen_mode.store(fg_on ? 1 : 0, std::memory_order_release);
+        nx::plat::g_ps5_framegen_mode.store(0, std::memory_order_release);
     }
-    /* Native 1080p + AMD FSR 1.0 (EASU + RCAS) + 16x AF (use game's native LOD to save guest CPU in combat) */
+    /* Standard 1440p default + AMD FSR 1.0 (EASU + RCAS) + 16x AF; sync HDMI swapchain height on boot */
     std::string saved_res = nx::plat::setting("render_res");
-    setenv("NX_RENDER_RES", saved_res.empty() ? "1920x1080" : saved_res.c_str(), 0);
+    if (saved_res.empty()) saved_res = "2560x1440";
+    setenv("NX_RENDER_RES", saved_res.c_str(), 0);
+    {
+        uint32_t res_w = 0, res_h = 0;
+        if (std::sscanf(saved_res.c_str(), "%ux%u", &res_w, &res_h) == 2 ||
+            std::sscanf(saved_res.c_str(), "%uX%u", &res_w, &res_h) == 2) {
+            if (res_h >= 2160u) {
+                setenv("BAYO3_DISPLAY_HEIGHT", "2160", 0);
+            } else if (res_h >= 1440u) {
+                setenv("BAYO3_DISPLAY_HEIGHT", "1440", 0);
+            } else {
+                setenv("BAYO3_DISPLAY_HEIGHT", "1080", 0);
+            }
+        } else {
+            setenv("BAYO3_DISPLAY_HEIGHT", "1440", 0);
+        }
+    }
     setenv("NX_FSR", "1", 0);
     setenv("NX_FSR_SHARP", "0.2", 0);
     setenv("NX_ANISO", "16", 0);
 
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set;
-     * opt-in deep phase profiling only when prof.flag or BAYO3_PROF=1 is set (avoids TSC prof overhead). */
+     * silence non-verbose nx.log disk flushes via /dev/null to avoid cutscene I/O jitter. */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
     std::string prof_path = std::string(port_ps5_data_root()) + "/prof.flag";
     struct stat vst{};
@@ -1049,6 +1063,8 @@ int main(int /*argc*/, char ** /*argv*/) {
         setenv("NX_LOG_STDERR", "1", 0);
         std::string nx_log_path = std::string(port_ps5_data_root()) + "/logs/nx_run.log";
         setenv("NX_LOG", nx_log_path.c_str(), 0);
+    } else {
+        setenv("NX_LOG", "/dev/null", 0);
     }
     if (prof_on) {
         setenv("NX_REPLAY_PROF", "1", 0);

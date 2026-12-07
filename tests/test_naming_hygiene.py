@@ -26,7 +26,7 @@ LEGACY_TOKENS: tuple[str, ...] = (
 )
 
 LEGACY_PATTERN = re.compile(
-    r"\b(" + "|".join(re.escape(tok) for tok in LEGACY_TOKENS) + r")\b",
+    r"(?<![A-Za-z0-9])(" + "|".join(re.escape(tok) for tok in LEGACY_TOKENS) + r")(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 

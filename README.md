@@ -5,23 +5,25 @@
 [![Target: PlayStation 5 (RADV NAVI21)](https://img.shields.io/badge/Target-PS5%20Fat%2FSlim%2FPro%20(RADV%20NAVI21)-00439C.svg)](docs/ps5_vk_caps.json)
 [![Title ID: PPSA99204](https://img.shields.io/badge/PS5%20Title%20ID-PPSA99204-d9a441.svg)](port_config.json)
 
-Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and Linux Desktop Builder for **Bayonetta 3 (Nintendo Switch v1.2.0, `01004a4010fea000`)**, built on top of [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp) (AArch64 → C++20 static lifter + Horizon OS runtime + NVN → Vulkan 1.3 backend) and the `ps5-switch-recomp-template` PS5 native layer.
+Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-platform Desktop Builder (**Linux AppImage & Offline Windows x64 WSL2 ZIP**) for **Bayonetta 3 (Nintendo Switch v1.2.0, `01004a4010fea000`)**, built on [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp) and `ps5-switch-recomp-template`.
 
 > **Legal Notice:** This repository contains **zero** copyrighted game files, NSO binaries, RomFS archives, encryption keys (`prod.keys` / `title.keys`), pre-compiled shaders, `eboot.bin`, or copyrighted artwork. You must supply your own legally obtained, **decrypted** Bayonetta 3 v1.2.0 (`exefs/` + `romfs/`) dump.
 
 ---
 
-## Architecture Highlights
+## Release v0.1.0 Highlights
 
-- **100% Static AArch64 → C++20 Lifting:** Vendored immutable subset of `aoxzh/bayo3-recomp` (`third_party/upstream/`) lifts `main`, `subsdk0`, and `sdk` into native `x86_64-sie-ps5` C++20 code compiled by `clang` (`-Os` base + `-O3 -mavx2` hot chunks, `-fno-unwind-tables`, `-DNDEBUG`).
-- **PS5 FW 13.59 39-bit Guest VA Map (`ps5/bayo3_ps5_va.h`):** Places all Bayonetta 3 guest regions (`modules` 512 MiB @ `0x24_0000_0000`, `heap` 6 GiB, `alias` 16 GiB, `stack` 4 GiB, `kernel` 4 GiB, `thunk` 1 MiB) inside the verified PS5 W3 `[144 GiB, 256 GiB)` window with every contiguous reservation `<= 16 GiB` (avoiding `sceKernelReserveVirtualRange` `0x80ff0101` and OS/RADV `[2,64)G` / `[80,144)G` ranges).
-- **Native PS5 `nx::plat::*` Layer (`ps5/platform_ps5.cpp`, `vk_wsi_ps5.cpp`, `memguard_ps5.cpp`, `movie_ps5.cpp`):**
-  - Lazy 64 KiB DMEM demand-commit with race-free private-VA zeroing (`ps5/port_mem_ps5.c`).
-  - Calibrated `sceKernelReadTsc()` monotonic clock (~11.8 ns).
-  - `VK_KHR_display` surface (60 Hz / 119.88 Hz) + `VK_EXT_external_memory_host` UMA zero-copy + RADV ASTC decode.
-  - DualSense (`libScePad`) + 48 kHz s16 stereo `libSceAudioOut` (`240↔256` ring, prio 600 with 5333 µs error pacing).
-  - Multi-drive discovery (`/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`, `/data`), per-user saves (`saves/user_<uid>/`), clean `LoadExec("exit")`, and silent `stderr` by default.
-- **Offline Shaders & All-in-One `.ffpkg`:** Extracts and validates Maxwell → SPIR-V shaders offline into `shader-cache.pack` (`pread()` O(log N)) and packages read-only titles into FreeBSD UFS2 `PPSA99204.ffpkg` for ShadowMountPlus via bundled `tools/ufs2tool/UFS2Tool.dll`.
+- **100% Self-Contained Pipeline:** Fresh clones bundle `third_party/upstream/`, framework-dependent MIT `.NET 10` `tools/bayo3_shader_harness/`, `tools/ufs2tool/`, `tools/nxshader/` Kraken source builder, and procedural Umbran Triple-Moon 4K `BC7_UNORM` artwork. Only the open-source `ps5-kit-v1` SDK (`ps5-kit-v1.tar.zst`) is shipped separately in the same `v0.1.0` release.
+- **Native PS5 Display & Frame Pacing (No FrameGen 2X):**
+  - **`1440p` (`2560x1440`) Standard (Default)** locked at native 60 FPS with calibrated HDMI mode selection (`BAYO3_DISPLAY_HEIGHT`).
+  - **`1080p` (`1920x1080`) Minimum** and **`4K` (`3840x2160`) Experimental**, selectable in the in-game Umbran Menu (`L1+R1+Options` or `L3+R3`) and builder presets.
+  - **Configurable 5-Position + OFF FPS HUD:** Defaults to **Top-Right** (`top_right`, keeping Bayonetta 3's top-left HP bar clear), switchable live to Top-Center, Top-Left, Bottom-Left, Bottom-Right, or OFF (`bayo3.ini` `fps_hud` / `fps_hud_pos`).
+- **Synchronized Cutscene Audio & Video:** Hardware-paced `NX_PRESENT_QUEUE=3`, `NX_COPY_BEHIND=3`, FFmpeg `AVFrame.pts` frame timestamping (`movie_ps5.cpp`), 8-pixel UV interleave conversion, and automatic `audio_pause()` while the in-game Umbran Menu is open.
+- **4-Page Umbran Builder (`△ / □ / ○ / ✕`) + GameBanana `○ Mods`:**
+  - `△` **Build & Shaders:** Decrypted dump selector, resolution/FPS/HUD presets, offline SPIR-V translation, ShadowMountPlus `.ffpkg` packer (dynamic UFS2 `-i` inodes).
+  - `□` **PS5 Layout & Art:** Custom cover/logo 4K `BC7_UNORM` DDS generator (`pic0.dds` / `pic1.dds` + `icon0.png`) and live `/app0` / `/data` folder tree preview.
+  - `○` **Mods (GameBanana ID `16474`):** Browse, inspect screenshot carousel, validate/filter non-RomFS mods, stage cleanly to `<mod>/romfs/`, and push or remove mods over FTP.
+  - `✕` **Deploy to PS5:** Passive FTP upload across `/mnt/ext1`, `/data`, `/mnt/ext0`, and `/mnt/usb0` with strict save protection locking `user/save*`, `users.txt`, and `saves/`.
 
 ---
 
@@ -33,113 +35,110 @@ Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and Linux Desk
 | Recompiled C++20 codegen + objects (`<out_dir>/.work`) | Host PC (temporary build work dir) | ~8–12 GB |
 | Loose PS5 title output (`out/PPSA99204/`) | Host PC | ~16 GB |
 | Optional all-in-one UFS2 `PPSA99204.ffpkg` | Host PC (if ShadowMountPlus `.ffpkg` enabled) | ~16 GB |
-| Installed game + shader cache + saves | PS5 (`/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`, or `/data`) | ~17 GB |
+| Installed game + SPIR-V cache + saves | PS5 (`/mnt/ext1`, `/mnt/ext0`, `/mnt/usb0`, or `/data`) | ~17 GB |
 
 ---
 
-## Install & Configure the PS5 Homebrew SDK (`ps5-kit`)
+## Install & Configure the PS5 Homebrew SDK (`ps5-kit-v1`)
 
-Only the open-source **PS5 Homebrew SDK (`ps5-kit`)** is external — no proprietary Sony SDK is required or supported.
-
-`ps5-kit` is assembled exclusively from open-source community projects:
-- `ps5-payload-dev/sdk`, `pacbrew-repo`, `mihawk-99/PS5_PayloadSDK`, `PS5_Vulkan`, `PS5_Mesa` (RADV NAVI21), and LLVM/Clang (`clang`, `ld.lld`, `llvm-nm`, `ps5-native-tool`).
+Only the open-source **PS5 Homebrew SDK (`ps5-kit-v1`)** is external — no proprietary Sony SDK is required or supported.
 
 ### 1. Install Linux Host Dependencies
 
 - **Arch Linux / CachyOS / SteamOS / EndeavourOS:**
   ```bash
-  sudo pacman -S --needed base-devel git python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers dotnet-sdk
+  sudo pacman -S --needed base-devel git python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers spirv-tools dotnet-sdk
   ```
 - **Ubuntu 24.04+ / Debian / Linux Mint:**
   ```bash
   sudo apt update
-  sudo apt install -y build-essential git python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libvulkan-dev libxcb-cursor0 libegl1 libxkbcommon-x11-0 dotnet-sdk-8.0
+  sudo apt install -y build-essential clang lld git python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libvulkan-dev spirv-tools libxcb-cursor0 libegl1 libxkbcommon-x11-0
+  # Install .NET 10 SDK (via apt if available or official dotnet-install.sh --channel 10.0)
   ```
 - **Fedora:**
   ```bash
-  sudo dnf install -y @development-tools git python3 python3-pip ninja-build zstd libzstd-devel opus-devel tar squashfs-tools curl vulkan-headers dotnet-sdk-8.0
+  sudo dnf install -y @development-tools clang lld git python3 python3-pip ninja-build zstd libzstd-devel opus-devel tar squashfs-tools curl vulkan-headers spirv-tools dotnet-sdk-10.0
   ```
 
 ### 2. Download & Extract `ps5-kit-v1` (NO `--strip-components=1`)
 
-Download `ps5-kit-v1.tar.zst` and its `.sha256` sidecar from **this repository's own `ps5-kit-v1` release**:
+Download `ps5-kit-v1.tar.zst` and its `.sha256` sidecar from the **`v0.1.0` release**:
 
 ```bash
 mkdir -p ~/ps5-kit
-curl -L -o ps5-kit-v1.tar.zst "https://github.com/Cloudiny/bayo3-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst"
-curl -L -o ps5-kit-v1.tar.zst.sha256 "https://github.com/Cloudiny/bayo3-ps5-recomp/releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst.sha256"
+curl -L -o ps5-kit-v1.tar.zst "https://github.com/Cloudiny/bayo3-ps5-recomp/releases/download/v0.1.0/ps5-kit-v1.tar.zst"
+curl -L -o ps5-kit-v1.tar.zst.sha256 "https://github.com/Cloudiny/bayo3-ps5-recomp/releases/download/v0.1.0/ps5-kit-v1.tar.zst.sha256"
 sha256sum -c ps5-kit-v1.tar.zst.sha256
 tar --zstd -xf ps5-kit-v1.tar.zst -C ~/ps5-kit
-ls ~/ps5-kit
+export BAYO3_PS5_SDK_SRC=~/ps5-kit
 ```
 
-> **IMPORTANT:** Do **not** pass `--strip-components=1` — `ps5-kit-v1.tar.zst` stores `kit/` and `tools/` directly at the archive root. Verify that `ls ~/ps5-kit` shows:
-> - `kit/kit.json`
-> - `kit/lib/libvulkan_radeon.ps5.a`
-> - `kit/sdk/target/lib/libps5platform.a`
-> - `tools/bin/{clang, ld.lld, llvm-nm, ps5-native-tool}`
+Or run the automatic downloader:
 
-### 3. Configure the SDK Path (Choose Any One Method)
-
-1. **Desktop Builder GUI (`PS5Bayo3Builder` AppImage):** Click **Browse** in the PS5 SDK row and select `~/ps5-kit`, then click **Verify Kit** (should report `clang`, `ld.lld`, `ps5-native-tool`, and `kit.json` OK).
-2. **Environment Variable:**
-   ```bash
-   export BAYO3_PS5_SDK_SRC=~/ps5-kit
-   ```
-3. **Git Checkout Setup Script:**
-   ```bash
-   python3 scripts/setup_ps5_sdk.py --sdk-src ~/ps5-kit
-   ```
+```bash
+python3 scripts/setup_ps5_sdk.py --download
+```
 
 ---
 
 ## Quickstart
 
-### Phase 0: Build & Run the Hardware Smoke Test (`PPSA99204`)
-
-Validates `param.json` (`FMEM = 1 GiB`), RADV `NAVI21` caps, `VK_EXT_external_memory_host`, and all 5 Bayonetta 3 FW 13.59 VA reservations (`BAYO3_VA_LAYOUT_OK`) on real PS5 hardware in `< 10 s`:
+### Build Shader Harness & Verify PS5 C++20 Cross-Compilation
 
 ```bash
-python3 scripts/build_smoke_ps5.py
-python3 scripts/ps5_test_harness.py \
-  --host <PS5_IP> \
-  --data-root /mnt/ext1/bayo3-ps5 \
-  --exit --shadowmount-remount --launch PPSA99204 --wake --logs ./logs
-```
-
-### Verify PS5 C++20 Bridge Cross-Compilation (No Game Dump Needed)
-
-```bash
+python3 scripts/build_shader_harness.py
 python3 scripts/build_bayo3_ps5.py --check-toolchain
+python3 scripts/build_bayo3_ps5.py --runtime-only -j 12
 ```
 
 ### Audit & Build From Your Decrypted Bayonetta 3 v1.2.0 Dump
 
 ```bash
 python3 scripts/bayo3_preflight_audit.py /path/to/bayo3_1.2.0_decrypted
-python3 scripts/build_bayo3_ps5.py --game-dir /path/to/bayo3_1.2.0_decrypted --out-dir /path/to/Out-PS5
-python3 scripts/prepare_bayo3_shaders.py --romfs /path/to/bayo3_1.2.0_decrypted/romfs --out-pack /path/to/Out-PS5/shader-cache/shader-cache.pack
+python3 scripts/build_bayo3_ps5.py --game-dir /path/to/bayo3_1.2.0_decrypted --out-dir out/PPSA99204
+python3 scripts/prepare_bayo3_shaders.py --game-dir /path/to/bayo3_1.2.0_decrypted --out-dir out/PPSA99204/spirv
 ```
 
-### Build the Reproducible Linux Desktop Builder AppImage
+Or launch the unified CLI / Desktop GUI (`1440p` @ `60 FPS`, Top-Right HUD, ShadowMountPlus `.ffpkg`):
 
 ```bash
-./scripts/build_reproducible_appimage.sh
+python3 -m builder.gui
+# CLI build + .ffpkg:
+python3 -m builder.cli --build --build-ffpkg --game-dir /path/to/bayo3_1.2.0_decrypted --storage /mnt/ext1
 ```
 
-### Windows 10/11 Setup & Usage (WSL2 / Offline Windows Builder)
+### Package Releases (Linux AppImage & Complete Offline Windows WSL2 ZIP)
+
+```bash
+# Linux AppImage (out/PS5Bayo3Builder-v0.1.0-linux-x64.AppImage)
+python3 scripts/make_appimage.py
+
+# Complete Offline Windows x64 Builder (PS5Bayo3Builder.exe + runtime + project + wsl-rootfs.tar + ps5-kit-v1.tar.zst)
+python3 scripts/prepare_private_wsl_image.py --docker --out out
+python3 scripts/make_windows_builder.py \
+  --rootfs out/wsl-rootfs.tar \
+  --rootfs-sha256 out/wsl-rootfs.tar.sha256 \
+  --package-manifest out/wsl-rootfs-packages.txt \
+  --sdk-archive out/ps5-kit-v1.tar.zst \
+  --out out/PS5Bayo3Builder-v0.1.0-windows-x64.zip
+```
+
+---
+
+## Windows 10/11 Setup & Usage (Complete Offline WSL2 Builder)
 
 1. Enable **WSL2** on Windows 10 (2004+) / Windows 11 64-bit by running in **PowerShell as Administrator**:
    ```powershell
    wsl --install --no-distribution
    ```
-   Reboot if prompted, verify `wsl --status` shows Default Version `2`, and confirm Intel VT-x / AMD-V virtualization is enabled in BIOS.
-2. When using a pre-built offline Windows release ZIP (`PS5Bayo3Builder-v<version>-windows-x64.zip`), **extract the entire archive** to a short local folder (e.g., `C:\PS5Bayo3Builder\`) and run **`PS5Bayo3Builder.exe`**. On first build/verify, it automatically imports its own private WSL2 environment (`PS5Bayo3Builder-v2` under `%LOCALAPPDATA%`) and bundled `ps5-kit-v1` SDK without modifying personal WSL distros.
-3. **Troubleshooting:** If you see `The offline WSL filesystem is missing. Extract the complete release ZIP.`, verify you extracted the complete offline release archive (`PS5Bayo3Builder.exe`, `runtime/`, and `project/` including `wsl-rootfs.tar`). For `0x80370102`, enable BIOS virtualization and run `wsl --update` as Administrator. Alternatively, clone and build directly inside WSL2 Ubuntu 24.04 (`wsl --install -d Ubuntu-24.04`).
+   Reboot if prompted and verify `wsl --status` reports Default Version `2` (Intel VT-x / AMD-V enabled in BIOS).
+2. Download and extract **all files** from `PS5Bayo3Builder-v0.1.0-windows-x64.zip` into a short writable folder (e.g., `C:\PS5Bayo3Builder\`).
+3. Launch **`PS5Bayo3Builder.exe`**. On first build or Verify Kit, the builder automatically imports its private `PS5Bayo3Builder-v2` Ubuntu 24.04 WSL2 distro under `%LOCALAPPDATA%\PS5Bayo3Builder\wsl\` along with the bundled `ps5-kit-v1` SDK — never altering personal WSL distributions.
+4. For advanced details, see [docs/windows-offline-release.md](docs/windows-offline-release.md).
 
 ---
 
 ## Licensing & Attribution
 
-- PS5 platform layer, Builder GUI, and packaging scripts are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
-- Vendored upstream components from [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp), `SuperMarioWonderRecomp`, and `Witch-Time` preserve their original **MIT** ([LICENSE-MIT](LICENSE-MIT)) and **GPL-3.0-or-later** notices; see [CREDITS.md](CREDITS.md) and `third_party/upstream/docs/LICENSING.md`.
+- PS5 platform layer, Builder GUI, GameBanana integration, and packaging scripts are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
+- Vendored upstream components from [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp), `SuperMarioWonderRecomp`, and `Witch-Time` preserve their original **MIT** ([LICENSE-MIT](LICENSE-MIT)) and **GPL-3.0-or-later** notices; bundled MIT SPIR-V translator notices live under `tools/bayo3_shader_harness/LICENSE.*`; see [CREDITS.md](CREDITS.md) and `third_party/upstream/docs/LICENSING.md`.

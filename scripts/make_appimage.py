@@ -101,7 +101,23 @@ def _file_sha256(path: Path, chunk_size: int = 65536) -> str:
 
 
 def _copy_clean_tree(src: Path, dst: Path) -> None:
-    shutil.copytree(src, dst, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*~"))
+    shutil.copytree(
+        src,
+        dst,
+        symlinks=False,
+        ignore=shutil.ignore_patterns(
+            "__pycache__",
+            "*.pyc",
+            "*.pyo",
+            "*~",
+            "private",
+            "out",
+            ".work",
+            ".nuget",
+            "obj",
+            "bin",
+        ),
+    )
 
 
 def _copy_isolated_headers(src_headers: Path, dst_headers: Path) -> None:
@@ -170,9 +186,14 @@ Categories=Utility;Development;
 
 
 def _write_icon(appdir: Path) -> Path:
+    icon_dst = appdir / f"{APP_NAME}.png"
+    custom = PROJECT_ROOT / "builder" / "assets" / "builder-icon.png"
+    if custom.is_file():
+        shutil.copy2(custom, icon_dst)
+        shutil.copy2(custom, appdir / ".DirIcon")
+        return icon_dst
     with tempfile.TemporaryDirectory() as tmp:
         art = generate_port_artwork(Path(tmp))
-        icon_dst = appdir / f"{APP_NAME}.png"
         shutil.copy2(art["icon0.png"], icon_dst)
         shutil.copy2(art["icon0.png"], appdir / ".DirIcon")
         return icon_dst
@@ -184,7 +205,7 @@ def stage_appdir(
     bundle_xlate: bool = True,
     bundle_runtime_lib: bool = True,
 ) -> Path:
-    """Stage clean game-free *appdir* for AppRun testing or appimagetool."""
+    """Stage clean game-free *appdir* for AppRun testing, AppImage, or Windows project tree."""
     appdir = Path(appdir)
     if appdir.exists():
         shutil.rmtree(appdir)
@@ -194,23 +215,29 @@ def stage_appdir(
     for dir_name in ("builder", "scripts", "ps5"):
         _copy_clean_tree(PROJECT_ROOT / dir_name, share_root / dir_name)
 
-    ufs2_src = PROJECT_ROOT / "tools" / "ufs2tool"
-    if ufs2_src.is_dir():
-        _copy_clean_tree(ufs2_src, share_root / "tools" / "ufs2tool")
+    for tool_name in ("bayo3_shader_harness", "ufs2tool", "nxshader", "nup"):
+        tool_src = PROJECT_ROOT / "tools" / tool_name
+        if tool_src.is_dir():
+            _copy_clean_tree(tool_src, share_root / "tools" / tool_name)
+    harness_wrap = share_root / "tools" / "bayo3_shader_harness" / "ShaderHarness"
+    if harness_wrap.is_file():
+        harness_wrap.chmod(0o755)
 
     upstream_src = PROJECT_ROOT / "third_party" / "upstream"
     if upstream_src.is_dir():
         (share_root / "third_party").mkdir(parents=True, exist_ok=True)
         _copy_clean_tree(upstream_src, share_root / "third_party" / "upstream")
 
-    shutil.copy2(PROJECT_ROOT / "port_config.json", share_root / "port_config.json")
+    for doc_name in ("port_config.json", "LICENSE", "LICENSE-MIT", "CREDITS.md", "README.md", "PORT_BOOTSTRAP.md", "requirements.txt"):
+        src_doc = PROJECT_ROOT / doc_name
+        if src_doc.is_file():
+            shutil.copy2(src_doc, share_root / doc_name)
+
     (share_root / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "docs" / "ps5_vk_caps.json", share_root / "docs" / "ps5_vk_caps.json")
     variants_tsv = PROJECT_ROOT / "docs" / f"{PORT_SLUG}_shader_variants.tsv"
     if variants_tsv.is_file():
         shutil.copy2(variants_tsv, share_root / "docs" / f"{PORT_SLUG}_shader_variants.tsv")
-    shutil.copy2(PROJECT_ROOT / "LICENSE", share_root / "LICENSE")
-    shutil.copy2(PROJECT_ROOT / "README.md", share_root / "README.md")
 
     if bundle_runtime_lib:
         runtime_a = PROJECT_ROOT / "build" / RUNTIME_LIB_NAME

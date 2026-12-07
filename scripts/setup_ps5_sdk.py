@@ -26,8 +26,8 @@ from builder import ENV_PREFIX, env_get  # noqa: E402
 
 DEFAULT_DEST = PROJECT_ROOT / "third_party" / "ps5-sdk"
 DEFAULT_SDK_URL = (
-    "https://github.com/Cloudiny/dkb-ps5-recomp/"
-    "releases/download/ps5-kit-v1/ps5-kit-v1.tar.zst"
+    "https://github.com/Cloudiny/bayo3-ps5-recomp/"
+    "releases/download/v0.1.0/ps5-kit-v1.tar.zst"
 )
 DEFAULT_SDK_SHA256 = "57f1c2a98b915eae28435387452bb91979a6b14847ffc9cc42a94903a4596081"
 

@@ -182,7 +182,9 @@ def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
     assert 'setenv("NX_EARLY_COMPLETE", "1", 0);' in plat_src
     assert 'setenv("NX_RECORD_COMPACT", "1", 0);' in plat_src
     assert 'setenv("NX_RECORD_BATCH", "1", 0);' in plat_src
-    assert 'setenv("NX_PRESENT_QUEUE", "4", 0);' in plat_src
+    assert 'setenv("NX_PRESENT_QUEUE", "3", 0);' in plat_src
+    assert 'setenv("NX_COPY_BEHIND", "3", 0);' in plat_src
+    assert 'setenv("BAYO3_DISPLAY_HEIGHT"' in plat_src
     assert 'setenv("NX_MICRO", "1", 0);' in plat_src
     assert 'setenv("NX_CRASH_NVN", "0", 0);' in plat_src
     assert 'setenv("NX_REPLAY_CUTS", "all", 0);' in plat_src
@@ -196,7 +198,11 @@ def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
 
     menu_src = (PROJECT_ROOT / "ps5" / "hud_menu_ps5.cpp").read_text(encoding="utf-8")
     assert "std::atomic<int> g_ps5_fps_cap{60};" in menu_src
-    assert '{"60 FPS", "30 FPS", "30 + FG 2X"}' in menu_src
+    assert '{"60 FPS", "30 FPS"}' in menu_src
+    assert "bayo3_ps5_hud_position" in menu_src
+    assert '"1440P"' in menu_src
+    assert '"4K (EXP)"' in menu_src
+    assert '"1080P"' in menu_src
     assert '"< %s >"' in menu_src
 
     build_src = (PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py").read_text(encoding="utf-8")

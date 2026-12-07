@@ -1,6 +1,6 @@
-# ps5-switch-recomp-template — Bilingual ES/EN CLI for PS5PortBuilder.
+# bayo3-ps5-recomp — Bilingual ES/EN CLI for PS5Bayo3Builder.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Parameterized ES/EN command-line interface (check, layout, build, artwork, and safe FTP deploy)."""
+"""Parameterized ES/EN CLI (check, layout, build, shader prep, artwork, .ffpkg, and safe FTP deploy)."""
 
 from __future__ import annotations
 
@@ -18,19 +18,21 @@ from builder import (
     APP_NAME,
     APP_TITLE,
     DATA_SLUG,
+    DEFAULT_FPS_CAP,
+    DEFAULT_HUD_POS,
+    DEFAULT_RES,
     ENV_PREFIX,
     INI_NAME,
     PORT_SLUG,
     PROJECT_ROOT,
-    RUNTIME_LIB_NAME,
     TITLE_ID,
     UPSTREAM_REPO_NAME,
-    XLATE_BIN_NAME,
     __version__,
     env_get,
 )
 from builder.artwork import ArtworkOptions, generate_port_artwork
 from builder.bc7_dds import generate_ps5_home_dds
+from builder.ffpkg import build_ffpkg
 from builder.ftp_deploy import (
     DATA_ROOT_MARKER_NAME,
     DEFAULT_PROMPTS_DIR,
@@ -38,6 +40,7 @@ from builder.ftp_deploy import (
     DEFAULT_TITLE_DIR,
     SUPPORTED_STORAGE_ROOTS,
     default_prompts_dir,
+    deploy_ffpkg,
     deploy_full_title,
     normalize_storage_root,
     prompts_dir_name_for_layout,
@@ -45,13 +48,22 @@ from builder.ftp_deploy import (
 )
 from builder.game_source import resolve_game_source
 
-UPSTREAM_ROOT = PROJECT_ROOT.parent / UPSTREAM_REPO_NAME
+UPSTREAM_ROOT = PROJECT_ROOT / "third_party" / UPSTREAM_REPO_NAME
 SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
 HEADERS_DIR = PROJECT_ROOT / "build" / "ps5-headers"
 CAPS_PATH = PROJECT_ROOT / "docs" / "ps5_vk_caps.json"
-RUNTIME_ARCHIVE = PROJECT_ROOT / "build" / RUNTIME_LIB_NAME
-XLATE_BIN = PROJECT_ROOT / "build" / "xlate" / XLATE_BIN_NAME
-VULKAN_EBOOT = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan" / "eboot.bin"
+HARNESS_DLL = PROJECT_ROOT / "tools" / "bayo3_shader_harness" / "Ryujinx.Graphics.Shader.dll"
+UFS2TOOL_DLL = PROJECT_ROOT / "tools" / "ufs2tool" / "UFS2Tool.dll"
+VULKAN_EBOOT = PROJECT_ROOT / "out" / TITLE_ID / "eboot.bin"
+
+SUPPORTED_RESOLUTIONS: tuple[str, ...] = ("1920x1080", "2560x1440", "3840x2160")
+SUPPORTED_HUD_POSITIONS: tuple[str, ...] = (
+    "top_right",
+    "top_center",
+    "top_left",
+    "bottom_left",
+    "bottom_right",
+)
 
 
 def is_appimage_mode() -> bool:
@@ -81,21 +93,21 @@ def writable_work_root() -> Path:
 def default_title_dir() -> Path:
     """Return mutable default output bundle directory."""
     if is_appimage_mode():
-        return writable_work_root() / "out" / f"{TITLE_ID}-vulkan"
+        return writable_work_root() / "out" / TITLE_ID
     return DEFAULT_TITLE_DIR
 
 
 def default_cli_prompts_dir(layout: str = "western") -> Path:
-    """Return mutable default PlayStation prompt overlay directory."""
+    """Return mutable default overlay directory."""
     if is_appimage_mode():
         return writable_work_root() / "build" / prompts_dir_name_for_layout(layout)
     return default_prompts_dir(layout)
 
 
 def default_shaders_dir() -> Path:
-    """Return mutable default PS5 shader cache directory."""
+    """Return mutable default PS5 SPIR-V directory."""
     if is_appimage_mode():
-        return writable_work_root() / "build" / "shader-cache"
+        return writable_work_root() / "build" / "spirv"
     return DEFAULT_SHADER_CACHE_DIR
 
 
@@ -112,7 +124,7 @@ def _is_valid_sdk(sdk_dir: Path) -> bool:
 
 
 def _is_valid_upstream(upstream_root: Path) -> bool:
-    return (upstream_root / "runtime").is_dir() or (upstream_root / "src").is_dir()
+    return (upstream_root / "runtime" / "src").is_dir() or (upstream_root / "runtime").is_dir()
 
 
 def _appimage_search_roots() -> list[Path]:
@@ -134,7 +146,7 @@ def _appimage_search_roots() -> list[Path]:
 
 def resolve_sdk_dir() -> Path:
     """Resolve PS5 SDK directory via env var, bundled path, or AppImage ancestor dirs."""
-    env_sdk = env_get("PS5_SDK_SRC")
+    env_sdk = env_get("PS5_SDK_SRC") or os.environ.get("PS5_SDK_SRC", "").strip()
     if env_sdk:
         return Path(env_sdk).expanduser()
     if SDK_DIR.exists():
@@ -148,7 +160,7 @@ def resolve_sdk_dir() -> Path:
 
 
 def resolve_upstream_root() -> Path:
-    """Resolve upstream PC recomp repo via env var, sibling path, or AppImage ancestor dirs."""
+    """Resolve bundled third_party/upstream tree via env var, repo path, or AppImage roots."""
     env_upstream = env_get("UPSTREAM_SRC")
     if env_upstream:
         return Path(env_upstream).expanduser()
@@ -156,7 +168,10 @@ def resolve_upstream_root() -> Path:
         return UPSTREAM_ROOT
     if is_appimage_mode():
         for root in _appimage_search_roots():
-            for cand in (root / UPSTREAM_REPO_NAME, root.parent / UPSTREAM_REPO_NAME):
+            for cand in (
+                root / "third_party" / UPSTREAM_REPO_NAME,
+                root / UPSTREAM_REPO_NAME,
+            ):
                 if _is_valid_upstream(cand) or cand.exists():
                     return cand
     return UPSTREAM_ROOT
@@ -166,13 +181,14 @@ MESSAGES: dict[str, dict[str, str]] = {
     "en": {
         "check_header": f"{APP_NAME} v{__version__} ({TITLE_ID}) — Readiness Check",
         "sdk": "PS5 SDK (third_party/ps5-sdk)",
-        "headers": "Isolated PS5 headers (build/ps5-headers)",
-        "upstream": f"Upstream recomp repo ({UPSTREAM_REPO_NAME})",
+        "upstream": f"Bundled recomp core (third_party/{UPSTREAM_REPO_NAME})",
+        "harness": "SPIR-V ShaderHarness (tools/bayo3_shader_harness)",
+        "ufs2": "UFS2 .ffpkg packager (tools/ufs2tool)",
         "caps": "Locked Vulkan caps (docs/ps5_vk_caps.json)",
-        "runtime": f"Static PS5 runtime (build/{RUNTIME_LIB_NAME})",
-        "xlate": f"Shader translator (build/xlate/{XLATE_BIN_NAME})",
-        "eboot": f"Signed FSELF (out/{TITLE_ID}-vulkan/eboot.bin)",
-        "dotnet": ".NET SDK (shader translator)",
+        "eboot": f"Signed FSELF (out/{TITLE_ID}/eboot.bin)",
+        "dotnet": ".NET 10 runtime (shaders & UFS2Tool)",
+        "spirv_val": "SPIRV-Tools validator (spirv-val)",
+        "ninja": "Ninja build system (ninja)",
         "pyqt6": "PyQt6 (desktop GUI)",
         "ready": "READY",
         "missing": "MISSING",
@@ -184,44 +200,45 @@ MESSAGES: dict[str, dict[str, str]] = {
         "need_game_dir": f"ERROR: --game-dir (or {ENV_PREFIX}_GAME_DIR env var) is required for --build.",
         "need_sdk_env": (
             f"ERROR: Valid PS5 SDK not found at {{path}}. "
-            f"Set {ENV_PREFIX}_PS5_SDK_SRC=/path/to/ps5-sdk before running --build."
+            f"Set {ENV_PREFIX}_PS5_SDK_SRC=/path/to/ps5-sdk or run scripts/setup_ps5_sdk.py --download."
         ),
         "need_upstream_env": (
-            f"ERROR: Valid upstream {UPSTREAM_REPO_NAME} repo not found at {{path}}. "
-            f"Set {ENV_PREFIX}_UPSTREAM_SRC=/path/to/{UPSTREAM_REPO_NAME} before running --build."
+            f"ERROR: Valid bundled recomp core not found at {{path}}."
         ),
         "build_done": f"Build + artwork + {INI_NAME} completed:",
+        "ffpkg_done": f"ShadowMountPlus .ffpkg created:",
         "deploy_done": "Deploy summary",
         "no_action": "Specify --check, --show-layout, --build, or --deploy-ftp <IP>. Use --help for options.",
     },
     "es": {
         "check_header": f"{APP_NAME} v{__version__} ({TITLE_ID}) — Verificación de Entorno",
         "sdk": "SDK de PS5 (third_party/ps5-sdk)",
-        "headers": "Cabeceras PS5 aisladas (build/ps5-headers)",
-        "upstream": f"Repositorio upstream ({UPSTREAM_REPO_NAME})",
+        "upstream": f"Núcleo recomp integrado (third_party/{UPSTREAM_REPO_NAME})",
+        "harness": "SPIR-V ShaderHarness (tools/bayo3_shader_harness)",
+        "ufs2": "Empaquetador UFS2 .ffpkg (tools/ufs2tool)",
         "caps": "Capacidades Vulkan bloqueadas (docs/ps5_vk_caps.json)",
-        "runtime": f"Runtime estático PS5 (build/{RUNTIME_LIB_NAME})",
-        "xlate": f"Traductor de shaders (build/xlate/{XLATE_BIN_NAME})",
-        "eboot": f"FSELF firmado (out/{TITLE_ID}-vulkan/eboot.bin)",
-        "dotnet": ".NET SDK (traductor de shaders)",
-        "pyqt6": "PyQt6 (interfaz gráfica)",
+        "eboot": f"FSELF firmado (out/{TITLE_ID}/eboot.bin)",
+        "dotnet": "Runtime .NET 10 (shaders y UFS2Tool)",
+        "spirv_val": "Validador SPIRV-Tools (spirv-val)",
+        "ninja": "Compilador Ninja (ninja)",
+        "pyqt6": "PyQt6 (interfaz de escritorio)",
         "ready": "LISTO",
-        "missing": "FALTANTE",
+        "missing": "FALTA",
         "external": "EXTERNO",
         "built": "COMPILADO",
-        "not_built": "NO COMPILADO",
+        "not_built": "SIN COMPILAR",
         "available": "DISPONIBLE",
-        "layout_header": f"Estructura de Rutas en PS5 ({TITLE_ID}):",
+        "layout_header": f"Estructura Destino PS5 ({TITLE_ID}):",
         "need_game_dir": f"ERROR: --game-dir (o {ENV_PREFIX}_GAME_DIR) es obligatorio para --build.",
         "need_sdk_env": (
-            f"ERROR: No se encontró un SDK de PS5 válido en {{path}}. "
-            f"Define {ENV_PREFIX}_PS5_SDK_SRC=/ruta/al/ps5-sdk antes de ejecutar --build."
+            f"ERROR: No se encontró un SDK PS5 válido en {{path}}. "
+            f"Define {ENV_PREFIX}_PS5_SDK_SRC=/ruta/ps5-sdk o ejecuta scripts/setup_ps5_sdk.py --download."
         ),
         "need_upstream_env": (
-            f"ERROR: No se encontró un repositorio {UPSTREAM_REPO_NAME} válido en {{path}}. "
-            f"Define {ENV_PREFIX}_UPSTREAM_SRC=/ruta/al/{UPSTREAM_REPO_NAME} antes de ejecutar --build."
+            f"ERROR: No se encontró el núcleo recomp en {{path}}."
         ),
         "build_done": f"Compilación + arte + {INI_NAME} completados:",
+        "ffpkg_done": "Imagen ShadowMountPlus .ffpkg generada:",
         "deploy_done": "Resumen de despliegue",
         "no_action": "Indica --check, --show-layout, --build o --deploy-ftp <IP>. Usa --help para ver opciones.",
     },
@@ -229,7 +246,7 @@ MESSAGES: dict[str, dict[str, str]] = {
 
 
 def collect_readiness() -> dict[str, Any]:
-    """Probe local PS5 toolchain, isolated headers, upstream repo, and built artifacts."""
+    """Probe local PS5 toolchain, bundled upstream/harness/ufs2tool, and built artifacts."""
     appimage_mode = is_appimage_mode()
     sdk_dir = resolve_sdk_dir()
     upstream_root = resolve_upstream_root()
@@ -238,6 +255,8 @@ def collect_readiness() -> dict[str, Any]:
     headers_bundled = HEADERS_DIR.exists()
     headers_ok = (HEADERS_DIR / "vma" / "vk_mem_alloc.h").is_file() and (HEADERS_DIR / "zstd.h").is_file()
     upstream_ok = _is_valid_upstream(upstream_root)
+    harness_ok = HARNESS_DLL.is_file()
+    ufs2_ok = UFS2TOOL_DLL.is_file()
 
     caps_ok = CAPS_PATH.is_file()
     caps_summary = ""
@@ -251,12 +270,6 @@ def collect_readiness() -> dict[str, Any]:
         except (OSError, ValueError):
             caps_ok = False
 
-    runtime_ok = RUNTIME_ARCHIVE.is_file()
-    runtime_size = RUNTIME_ARCHIVE.stat().st_size if runtime_ok else 0
-
-    xlate_ok = XLATE_BIN.is_file()
-    xlate_size = XLATE_BIN.stat().st_size if xlate_ok else 0
-
     eboot_path = default_title_dir() / "eboot.bin"
     eboot_ok = eboot_path.is_file()
     eboot_size = eboot_path.stat().st_size if eboot_ok else 0
@@ -268,6 +281,8 @@ def collect_readiness() -> dict[str, Any]:
         if proc.returncode == 0:
             dotnet_version = proc.stdout.strip()
 
+    spirv_val_ok = shutil.which("spirv-val") is not None
+    ninja_ok = shutil.which("ninja") is not None
     pyqt6_ok = importlib.util.find_spec("PyQt6") is not None
 
     return {
@@ -278,17 +293,21 @@ def collect_readiness() -> dict[str, Any]:
         "headers_ok": headers_ok,
         "upstream_root": str(upstream_root),
         "upstream_ok": upstream_ok,
+        "harness_ok": harness_ok,
+        "ufs2_ok": ufs2_ok,
         "caps_ok": caps_ok,
         "caps_summary": caps_summary,
-        "runtime_ok": runtime_ok,
-        "runtime_size": runtime_size,
-        "xlate_ok": xlate_ok,
-        "xlate_size": xlate_size,
+        "runtime_ok": eboot_ok,
+        "runtime_size": eboot_size,
+        "xlate_ok": harness_ok,
+        "xlate_size": HARNESS_DLL.stat().st_size if harness_ok else 0,
         "eboot_path": str(eboot_path),
         "eboot_ok": eboot_ok,
         "eboot_size": eboot_size,
         "dotnet_ok": bool(dotnet_version),
         "dotnet_version": dotnet_version,
+        "spirv_val_ok": spirv_val_ok,
+        "ninja_ok": ninja_ok,
         "pyqt6_ok": pyqt6_ok,
     }
 
@@ -305,47 +324,36 @@ def format_check_report(info: dict[str, Any], lang: str = "en") -> tuple[str, in
         lines.append(f"  {tag:<14} {label}{suffix}")
 
     ext_fail_txt = t["external"] if appimage_mode else t["missing"]
-    _row(t["sdk"], info["sdk_ok"], t["ready"], ext_fail_txt, info.get("sdk_dir", str(SDK_DIR)))
-    _row(t["headers"], info["headers_ok"], t["ready"], t["missing"], str(HEADERS_DIR))
-    _row(t["upstream"], info["upstream_ok"], t["ready"], ext_fail_txt, info.get("upstream_root", str(UPSTREAM_ROOT)))
-    _row(t["caps"], info["caps_ok"], t["ready"], t["missing"], info["caps_summary"])
-    _row(
-        t["runtime"],
-        info["runtime_ok"],
-        t["built"],
-        t["not_built"],
-        f"{info['runtime_size']:,} B ({info['runtime_size'] / (1024 * 1024):.2f} MiB)"
-        if info["runtime_ok"]
-        else str(RUNTIME_ARCHIVE),
-    )
-    if appimage_mode or info.get("xlate_ok"):
-        xlate_size = int(info.get("xlate_size", 0))
-        _row(
-            t["xlate"],
-            bool(info.get("xlate_ok")),
-            t["built"],
-            t["not_built"],
-            f"{xlate_size:,} B ({xlate_size / (1024 * 1024):.2f} MiB)"
-            if info.get("xlate_ok")
-            else str(XLATE_BIN),
-        )
+    _row(t["sdk"], bool(info["sdk_ok"]), t["ready"], ext_fail_txt, info.get("sdk_dir", str(SDK_DIR)))
+    _row(t["upstream"], bool(info["upstream_ok"]), t["ready"], t["missing"], info.get("upstream_root", str(UPSTREAM_ROOT)))
+    _row(t["harness"], bool(info.get("harness_ok")), t["ready"], t["missing"], str(HARNESS_DLL))
+    _row(t["ufs2"], bool(info.get("ufs2_ok")), t["ready"], t["missing"], str(UFS2TOOL_DLL))
+    _row(t["caps"], bool(info["caps_ok"]), t["ready"], t["missing"], info.get("caps_summary", ""))
     _row(
         t["eboot"],
-        info["eboot_ok"],
+        bool(info["eboot_ok"]),
         t["built"],
         t["not_built"],
         f"{info['eboot_size']:,} B ({info['eboot_size'] / (1024 * 1024):.2f} MiB)"
         if info["eboot_ok"]
         else info.get("eboot_path", str(VULKAN_EBOOT)),
     )
-    _row(t["dotnet"], info["dotnet_ok"], t["available"], t["missing"], info["dotnet_version"] or "dotnet")
-    _row(t["pyqt6"], info["pyqt6_ok"], t["available"], t["missing"])
+    _row(t["dotnet"], bool(info["dotnet_ok"]), t["available"], t["missing"], info.get("dotnet_version") or "dotnet")
+    _row(t["spirv_val"], bool(info.get("spirv_val_ok")), t["available"], t["missing"], "spirv-val")
+    _row(t["ninja"], bool(info.get("ninja_ok")), t["available"], t["missing"], "ninja")
+    _row(t["pyqt6"], bool(info["pyqt6_ok"]), t["available"], t["missing"])
 
     if appimage_mode:
-        headers_required = bool(info.get("headers_bundled", False))
-        core_ok = bool(info["caps_ok"]) and (bool(info["headers_ok"]) if headers_required else True)
+        core_ok = bool(info["caps_ok"]) and bool(info["upstream_ok"]) and bool(info["harness_ok"]) and bool(info["ufs2_ok"])
     else:
-        core_ok = info["sdk_ok"] and info["headers_ok"] and info["upstream_ok"] and info["caps_ok"]
+        core_ok = bool(
+            info["sdk_ok"]
+            and info["upstream_ok"]
+            and info["harness_ok"]
+            and info["ufs2_ok"]
+            and info["caps_ok"]
+            and info["dotnet_ok"]
+        )
     return "\n".join(lines), (0 if core_ok else 1)
 
 
@@ -361,29 +369,47 @@ def format_layout(lang: str = "en", storage_root: str = "/data") -> str:
             f"├── {DATA_ROOT_MARKER_NAME}",
             "├── sce_module/libc.prx",
             "├── sce_sys/icon0.png              (512x512)",
-            "├── sce_sys/pic0.dds               (3840x2160 4K BC7_UNORM; pic0.png fallback)",
-            "├── sce_sys/pic1.dds               (3840x2160 4K BC7_UNORM; pic1.png fallback)",
+            "├── sce_sys/pic0.dds               (3840x2160 4K BC7_UNORM logo hero)",
+            "├── sce_sys/pic1.dds               (3840x2160 4K BC7_UNORM backdrop)",
             "└── sce_sys/param.json             (uploaded strictly LAST)",
             "",
             f"{data_root}/",
-            f"├── {INI_NAME}",
-            "├── romfs-index.bin",
-            "├── aoc-0/aoc-index.bin",
-            "├── aoc-0/romfs.bin",
-            "├── romfs-patches-ps/              (western layout: Cross Confirm)",
-            "├── romfs-patches-ps-nintendo/     (nintendo layout: Circle Confirm)",
-            "├── shader-cache/",
-            "│   ├── shader-cache.pack",
-            "│   ├── nvn2-origins.bin",
-            f"│   └── {XLATE_BIN_NAME}.id",
-            "├── mesa-cache/",
+            f"├── {INI_NAME}                     (render_res, fps_cap, fps_hud, fps_hud_pos, audio_volume)",
+            "├── analysis/*.bin                 (recomp symbol/reloc metadata)",
+            "├── extract/romfs/*.pkz            (Bayonetta 3 RomFS archives)",
+            "├── spirv/{results.tsv, *.spv}     (pre-translated Vulkan 1.2+ SPIR-V)",
+            "├── mods/                          (writable GameBanana RomFS mods)",
             "├── logs/",
-            "├── saves/                         (PROTECTED: never overwritten/deleted)",
-            "└── game/                          (staged ExeFS + packed merged romfs.bin)",
-            "    ├── exefs/{main,sdk,rtld,main.npdm}",
-            "    └── romfs/romfs.bin",
+            "├── user/save*/ + saves/           (PROTECTED: never overwritten/deleted)",
+            "└── (or /app0 inside ShadowMountPlus all-in-one PPSA99204.ffpkg)",
         ]
     )
+
+
+def write_bayo3_ini(
+    out_path: Path,
+    *,
+    res: str = DEFAULT_RES,
+    fps_cap: int = DEFAULT_FPS_CAP,
+    fps_hud: bool = True,
+    fps_hud_pos: str = DEFAULT_HUD_POS,
+    audio_volume: int = 100,
+) -> Path:
+    """Write flat bayo3.ini matching ps5/hud_menu_ps5.cpp & ps5/platform_ps5.cpp."""
+    norm_res = res if res in SUPPORTED_RESOLUTIONS else DEFAULT_RES
+    norm_cap = 30 if int(fps_cap) <= 30 else 60
+    norm_pos = fps_hud_pos if fps_hud_pos in SUPPORTED_HUD_POSITIONS else DEFAULT_HUD_POS
+    norm_vol = max(0, min(100, int(audio_volume)))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        f"fps_hud = {1 if fps_hud else 0}\n"
+        f"fps_hud_pos = {norm_pos}\n"
+        f"audio_volume = {norm_vol}\n"
+        f"render_res = {norm_res}\n"
+        f"fps_cap = {norm_cap}\n"
+    )
+    out_path.write_text(text, encoding="utf-8", newline="\n")
+    return out_path
 
 
 def _run_logged(
@@ -393,42 +419,41 @@ def _run_logged(
     env: dict[str, str],
     log_cb=None,
 ) -> None:
-    """Execute *cmd* streaming stdout/stderr live to *log_cb* (never buffering silently)."""
-    tail: list[str] = []
     proc = subprocess.Popen(
         cmd,
-        cwd=cwd,
+        cwd=str(cwd),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        encoding="utf-8",
-        errors="replace",
         bufsize=1,
     )
     assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.rstrip("\r\n")
-        if line:
-            tail.append(line)
-            if len(tail) > 15:
-                tail.pop(0)
-            if log_cb is not None:
-                log_cb(line)
-            else:
-                print(line)
+    tail: list[str] = []
+    for line in proc.stdout:
+        clean = line.rstrip("\r\n")
+        tail.append(clean)
+        if len(tail) > 40:
+            tail.pop(0)
+        if log_cb is not None:
+            log_cb(clean)
     rc = proc.wait()
     if rc != 0:
-        detail = "\n".join(tail[-10:]) if tail else f"exit status {rc}"
-        raise RuntimeError(f"{Path(cmd[1]).name if len(cmd) > 1 else cmd[0]} failed (rc={rc}):\n{detail}")
+        detail = "\n".join(tail[-12:])
+        raise subprocess.CalledProcessError(rc, cmd, output=detail)
 
 
 def _has_exefs(game_dir: Path) -> bool:
-    if (game_dir / "exefs").is_dir():
-        return True
-    updates = game_dir / "updates"
-    if updates.is_dir():
-        return any((d / "exefs").is_dir() for d in updates.iterdir() if d.is_dir())
+    if not game_dir.is_dir():
+        return False
+    for child in game_dir.iterdir():
+        if child.is_dir() and child.name.lower() == "exefs":
+            return True
+    for child in game_dir.iterdir():
+        if child.is_dir() and child.name.lower() == "updates":
+            for upd in child.iterdir():
+                if upd.is_dir() and any(s.is_dir() and s.name.lower() == "exefs" for s in upd.iterdir()):
+                    return True
     return False
 
 
@@ -436,9 +461,12 @@ def run_build_pipeline(
     *,
     game_dir: Path,
     title_dir: Path,
-    res: str = "2560x1440",
-    hz: int = 60,
-    frame_gen: str = "fsr3",
+    res: str = DEFAULT_RES,
+    hz: int = DEFAULT_FPS_CAP,
+    frame_gen: str = "off",
+    fps_hud: bool = True,
+    fps_hud_pos: str = DEFAULT_HUD_POS,
+    audio_volume: int = 100,
     storage_root: str = "/data",
     include_prompts: bool = True,
     prompts_layout: str = "western",
@@ -448,9 +476,12 @@ def run_build_pipeline(
     jobs: int | None = None,
     artwork_options: ArtworkOptions | None = None,
     keys_path: Path | None = None,
+    build_ffpkg_out: Path | None = None,
     log_cb=None,
 ) -> Path:
-    """Build full PS5 FSELF, offline shader cache, INI config, 4K BC7 artwork, and PS prompts."""
+    """Build Bayonetta 3 PS5 FSELF, offline SPIR-V shaders, bayo3.ini, 4K BC7 artwork, and optional .ffpkg."""
+    _ = frame_gen, include_prompts, prompts_layout, prompts_dir  # FrameGen intentionally removed for Bayo3
+
     def _log(msg: str) -> None:
         if log_cb is not None:
             log_cb(msg)
@@ -458,19 +489,12 @@ def run_build_pipeline(
     using_custom_title = title_dir.resolve() != default_title_dir().resolve()
     sub_cwd = (title_dir / ".work") if using_custom_title else writable_work_root()
     sub_cwd.mkdir(parents=True, exist_ok=True)
-    resolved_prompts_dir = (
-        prompts_dir
-        if prompts_dir is not None
-        else (
-            (title_dir / prompts_dir_name_for_layout(prompts_layout))
-            if using_custom_title
-            else default_cli_prompts_dir(prompts_layout)
-        )
-    )
+    title_dir.mkdir(parents=True, exist_ok=True)
+
     resolved_shaders_dir = (
         shaders_dir
         if shaders_dir is not None
-        else ((title_dir / "shader-cache") if using_custom_title else default_shaders_dir())
+        else ((title_dir / "spirv") if using_custom_title else (title_dir / "spirv"))
     )
     upstream_root = resolve_upstream_root()
     sdk_dir = resolve_sdk_dir()
@@ -496,91 +520,58 @@ def run_build_pipeline(
         )
 
     norm_storage = normalize_storage_root(storage_root)
-    build_script = PROJECT_ROOT / "scripts" / "build_port_ps5.py"
+    _, remote_data_root = storage_paths(norm_storage)
+    build_script = PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py"
     build_cmd = [
         sys.executable,
         str(build_script),
         "--game-dir",
         str(effective_game_dir),
-        "--mode",
-        "vulkan",
-        "--pack-romfs",
-        "--storage",
-        norm_storage,
         "--out-dir",
         str(title_dir),
+        "--sdk-src",
+        str(sdk_dir),
     ]
     if jobs:
         build_cmd.extend(["--jobs", str(jobs)])
     _run_logged(build_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
-    xlate_id_hex: str | None = None
-    packed_romfs_dir = title_dir / "game" / "romfs"
-    staged_exefs_dir = title_dir / "game" / "exefs"
-    if include_shaders and (packed_romfs_dir / "romfs.bin").is_file() and (packed_romfs_dir / "index.json").is_file():
-        xlate_dir = XLATE_BIN.parent if XLATE_BIN.is_file() else (sub_cwd / "build" / "xlate")
-        _log(f"Preparing offline PS5 shader cache in {resolved_shaders_dir}...")
+    if include_shaders:
+        _log(f"Preparing offline Bayonetta 3 SPIR-V shaders -> {resolved_shaders_dir}...")
         shader_cmd = [
             sys.executable,
-            str(PROJECT_ROOT / "scripts" / "prepare_ps5_shaders.py"),
-            "--prepare-ps5-romfs",
-            str(packed_romfs_dir),
-            "--xlate-dir",
-            str(xlate_dir),
+            str(PROJECT_ROOT / "scripts" / "prepare_bayo3_shaders.py"),
+            "--game-dir",
+            str(effective_game_dir),
             "--out-dir",
             str(resolved_shaders_dir),
         ]
-        if staged_exefs_dir.is_dir():
-            shader_cmd.extend(["--exefs", str(staged_exefs_dir)])
+        if jobs:
+            shader_cmd.extend(["--jobs", str(jobs)])
         _run_logged(shader_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
-    for id_cand in (
-        resolved_shaders_dir / f"{XLATE_BIN_NAME}.id",
-        XLATE_BIN.with_suffix(".id"),
-        sub_cwd / "build" / "xlate" / f"{XLATE_BIN_NAME}.id",
-    ):
-        if id_cand.is_file():
-            raw_id = id_cand.read_text(encoding="ascii", errors="ignore").strip().lower()
-            if len(raw_id) == 64:
-                xlate_id_hex = raw_id
-                break
-
-    ini_out = title_dir / INI_NAME
-    ini_cmd = [
-        sys.executable,
-        str(PROJECT_ROOT / "scripts" / "gen_ps5_ini.py"),
-        "--res",
-        res,
-        "--hz",
-        str(hz),
-        "--frame-gen",
-        frame_gen,
-        "--storage",
-        norm_storage,
-        "--packed-romfs",
-        "--out",
-        str(ini_out),
-    ]
-    if xlate_id_hex:
-        ini_cmd.extend(["--xlate-id", xlate_id_hex])
-    _run_logged(ini_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
+    write_bayo3_ini(
+        title_dir / INI_NAME,
+        res=res,
+        fps_cap=hz,
+        fps_hud=fps_hud,
+        fps_hud_pos=fps_hud_pos,
+        audio_volume=audio_volume,
+    )
+    (title_dir / DATA_ROOT_MARKER_NAME).write_text(f"{remote_data_root}\n", encoding="utf-8", newline="\n")
 
     generate_port_artwork(title_dir / "sce_sys", options=artwork_options)
     generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
 
-    prompts_script = PROJECT_ROOT / "scripts" / "ps_prompts.py"
-    if include_prompts and prompts_script.is_file():
-        prompts_cmd = [
-            sys.executable,
-            str(prompts_script),
-            "--romfs-dir",
-            str(effective_game_dir),
-            "--out-dir",
-            str(resolved_prompts_dir),
-            "--layout",
-            prompts_layout,
-        ]
-        _run_logged(prompts_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
+    if build_ffpkg_out is not None:
+        _log(f"Packing ShadowMountPlus .ffpkg -> {build_ffpkg_out}...")
+        build_ffpkg(
+            title_dir,
+            game_dir=effective_game_dir,
+            shader_cache_dir=resolved_shaders_dir if include_shaders else None,
+            out_ffpkg=build_ffpkg_out,
+            progress_cb=log_cb,
+        )
 
     return title_dir / "eboot.bin"
 
@@ -591,10 +582,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=f"{APP_NAME} — Bilingual ES/EN CLI for {APP_TITLE} ({TITLE_ID}).",
     )
     parser.add_argument("--lang", choices=("en", "es"), default="en", help="UI language (en|es).")
-    parser.add_argument("--check", action="store_true", help="Verify SDK, headers, upstream, caps, and artifacts.")
+    parser.add_argument("--check", action="store_true", help="Verify SDK, upstream, harness, ufs2tool, and caps.")
     parser.add_argument("--show-layout", action="store_true", help=f"Print <storage>/homebrew/{TITLE_ID}/ and <storage>/{DATA_SLUG}/ tree.")
     parser.add_argument("--build", action="store_true", help=f"Run full PS5 Vulkan build, {INI_NAME}, and artwork.")
+    parser.add_argument("--build-ffpkg", action="store_true", help=f"Also pack {TITLE_ID}.ffpkg (ShadowMountPlus all-in-one).")
+    parser.add_argument("--ffpkg-out", type=Path, default=None, help="Explicit output path for generated .ffpkg image.")
     parser.add_argument("--deploy-ftp", metavar="IP", default=None, help="Deploy bundle to PS5 IP over passive FTP.")
+    parser.add_argument("--deploy-ffpkg", action="store_true", help=f"Upload {TITLE_ID}.ffpkg over passive FTP instead of loose folders.")
     parser.add_argument("--port", type=int, default=2121, help="PS5 ftpsrv port (default: 2121).")
     parser.add_argument("--dry-run", action="store_true", help="Plan FTP deploy without opening any connection.")
     parser.add_argument("--force", action="store_true", help="Re-upload files even if remote SIZE matches.")
@@ -606,11 +600,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--game-file", type=Path, default=None, help="Alias for --game-dir when passing a file.")
     parser.add_argument("--keys", type=Path, default=None, help="Optional prod.keys path (for encrypted .xci/.nsp).")
     parser.add_argument("--title-dir", type=Path, default=None, help=f"Staged {TITLE_ID} output directory.")
-    parser.add_argument("--prompts-dir", type=Path, default=None, help="PlayStation prompt overlay directory.")
-    parser.add_argument("--shaders-dir", type=Path, default=None, help="Prepared PS5 shader cache directory.")
-    parser.add_argument("--res", choices=("1920x1080", "2560x1440", "3840x2160"), default="2560x1440")
-    parser.add_argument("--hz", type=int, choices=(60, 120), default=60)
-    parser.add_argument("--frame-gen", choices=("off", "fsr3"), default="fsr3")
+    parser.add_argument("--prompts-dir", type=Path, default=None, help="Optional prompts directory.")
+    parser.add_argument("--shaders-dir", type=Path, default=None, help="Prepared PS5 SPIR-V directory.")
+    parser.add_argument("--res", choices=SUPPORTED_RESOLUTIONS, default=DEFAULT_RES)
+    parser.add_argument("--hz", type=int, choices=(30, 60), default=DEFAULT_FPS_CAP, help="Target FPS cap (60 default or 30).")
+    parser.add_argument("--frame-gen", choices=("off",), default="off", help=argparse.SUPPRESS)
+    parser.add_argument("--fps-hud", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--hud-pos", choices=SUPPORTED_HUD_POSITIONS, default=DEFAULT_HUD_POS)
+    parser.add_argument("--audio-volume", type=int, default=100)
     parser.add_argument("--storage", choices=SUPPORTED_STORAGE_ROOTS, default="/data")
     parser.add_argument("--jobs", type=int, default=None, help="Parallel compile jobs for --build.")
     parser.add_argument("--cover-image", type=Path, default=None, help="Optional user-supplied cover image.")
@@ -631,11 +628,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.prompts_dir is not None
         else ((title_dir / prompts_dir_name_for_layout(args.prompts_layout)) if using_custom_title else default_cli_prompts_dir(args.prompts_layout))
     )
-    shaders_dir = (
-        args.shaders_dir
-        if args.shaders_dir is not None
-        else ((title_dir / "shader-cache") if using_custom_title else default_shaders_dir())
-    )
+    shaders_dir = args.shaders_dir if args.shaders_dir is not None else (title_dir / "spirv")
+    ffpkg_target = args.ffpkg_out or ((title_dir.parent / f"{TITLE_ID}.ffpkg") if (args.build_ffpkg or args.deploy_ffpkg) else None)
 
     artwork_opts: ArtworkOptions | None = None
     if args.cover_image is not None or args.logo_image is not None:
@@ -684,7 +678,10 @@ def main(argv: list[str] | None = None) -> int:
             title_dir=title_dir,
             res=args.res,
             hz=args.hz,
-            frame_gen=args.frame_gen,
+            frame_gen="off",
+            fps_hud=args.fps_hud,
+            fps_hud_pos=args.hud_pos,
+            audio_volume=args.audio_volume,
             storage_root=args.storage,
             include_prompts=args.include_prompts,
             prompts_layout=args.prompts_layout,
@@ -694,27 +691,43 @@ def main(argv: list[str] | None = None) -> int:
             jobs=args.jobs,
             artwork_options=artwork_opts,
             keys_path=args.keys,
+            build_ffpkg_out=ffpkg_target if args.build_ffpkg else None,
             log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")
+        if args.build_ffpkg and ffpkg_target is not None:
+            print(f"{t['ffpkg_done']} {ffpkg_target}")
 
     if args.deploy_ftp is not None or args.dry_run:
         ran_action = True
-        result = deploy_full_title(
-            host=args.deploy_ftp or "",
-            port=args.port,
-            title_dir=title_dir,
-            storage_root=args.storage,
-            prompts_dir=prompts_dir,
-            prompts_layout=args.prompts_layout,
-            shader_cache_dir=shaders_dir,
-            include_shaders=args.include_shaders,
-            include_prompts=args.include_prompts,
-            include_game=args.include_game,
-            force=args.force,
-            dry_run=args.dry_run,
-            progress_cb=print,
-        )
+        if args.deploy_ffpkg:
+            result = deploy_ffpkg(
+                host=args.deploy_ftp or "",
+                port=args.port,
+                ffpkg_path=ffpkg_target,
+                storage_root=args.storage,
+                dry_run=args.dry_run,
+                progress_cb=print,
+            )
+        else:
+            env_game = env_get("GAME_DIR")
+            game_dir = args.game_file or args.game_dir or (Path(env_game) if env_game else None)
+            result = deploy_full_title(
+                host=args.deploy_ftp or "",
+                port=args.port,
+                title_dir=title_dir,
+                storage_root=args.storage,
+                prompts_dir=prompts_dir,
+                prompts_layout=args.prompts_layout,
+                shader_cache_dir=shaders_dir,
+                game_dir=game_dir,
+                include_shaders=args.include_shaders,
+                include_prompts=args.include_prompts,
+                include_game=args.include_game,
+                force=args.force,
+                dry_run=args.dry_run,
+                progress_cb=print,
+            )
         print(
             f"{t['deploy_done']}: dry_run={result.dry_run}, "
             f"uploaded={len(result.uploaded)}, skipped={len(result.skipped)}"

@@ -221,7 +221,10 @@ int main(int argc, char **argv) {
 
     char proc_env[16];
     snprintf(proc_env, sizeof(proc_env), "%d", procs);
-    setenv("TOTK_XLATE_PROCS", proc_env, 1);
+#ifndef XLATE_PROCS_ENV
+#define XLATE_PROCS_ENV "PORT_XLATE_PROCS"
+#endif
+    setenv(XLATE_PROCS_ENV, proc_env, 1);
 
     cfg_init();
     /* Exact PS5 RADV NAVI21 Vulkan capabilities (mirrors docs/ps5_vk_caps.json). */

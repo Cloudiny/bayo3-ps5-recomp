@@ -165,6 +165,7 @@ def resolve_ps5_sdk(cli_sdk: Path | None = None) -> Path:
     candidates = [
         cli_sdk,
         Path(os.environ["BAYO3_PS5_SDK_SRC"]) if os.environ.get("BAYO3_PS5_SDK_SRC") else None,
+        Path(os.environ["PS5_SDK_SRC"]) if os.environ.get("PS5_SDK_SRC") else None,
         DEFAULT_PS5_SDK,
         Path.home() / "ps5-kit",
     ]
@@ -192,10 +193,13 @@ def stage_ps5_headers(work_root: Path) -> Path:
     nx_dir = inc_root / "nx"
     nx_dir.mkdir(parents=True, exist_ok=True)
 
-    # Symlink /usr/include/vulkan and /usr/include/vk_video (never expose host /usr/include to x86_64-sie-ps5!)
+    # Symlink /usr/local/include or /usr/include Vulkan headers (never expose host /usr/include to x86_64-sie-ps5!)
     for name in ("vulkan", "vk_video"):
-        sys_dir = Path("/usr/include") / name
-        if sys_dir.is_dir():
+        sys_dir = next(
+            (base / name for base in (Path("/usr/local/include"), Path("/usr/include")) if (base / name).is_dir()),
+            None,
+        )
+        if sys_dir is not None:
             dst_dir = inc_root / name
             if dst_dir.is_symlink():
                 dst_dir.unlink()
@@ -677,6 +681,7 @@ __asm__(
         "runtime/src/nvn/nvn_replay.cpp",
         "runtime/src/nvn/nvn_sampler.cpp",
         "runtime/src/nvn/nvn_sets.cpp",
+        "runtime/src/nvn/nvn_shaders.cpp",
         "runtime/src/nvn/nvn_state.cpp",
         "runtime/src/nvn/nvn_stencil.cpp",
         "runtime/src/nvn/nvn_upload.cpp",
@@ -1428,6 +1433,28 @@ __asm__(
                 + m_wb_loop
             )
             raw_text = raw_text.replace(m_wb_loop, avx2_unroll, 1)
+        elif nvn_unit == "runtime/src/nvn/nvn_shaders.cpp":
+            m_sh_inc = '#include "nvn_shaders.h"\n'
+            m_sh_dir = '    std::string dir = plat::data_root() + "/spirv/";'
+            for marker in (m_sh_inc, m_sh_dir):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_shaders.cpp")
+            raw_text = raw_text.replace(
+                m_sh_inc,
+                m_sh_inc + "#if defined(__PROSPERO__)\n#include <unistd.h>\n#endif\n",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_sh_dir,
+                "#if defined(__PROSPERO__)\n"
+                '    std::string dir = (access("/app0/spirv/results.tsv", R_OK) == 0)\n'
+                '                          ? std::string("/app0/spirv/")\n'
+                '                          : (plat::data_root() + "/spirv/");\n'
+                "#else\n"
+                '    std::string dir = plat::data_root() + "/spirv/";\n'
+                "#endif",
+                1,
+            )
         _write_if_changed(dst, raw_text)
         staged_nvn_map[nvn_unit] = dst
 
@@ -1520,8 +1547,32 @@ __asm__(
         "    transition(cb, g_panel, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);\n"
         "    const float scale = std::min({1.0f, float(g_sc_extent.width) * 0.94f / float(w), float(g_sc_extent.height) * 0.94f / float(h)});\n"
         "    const int32_t bw = int32_t(float(w) * scale), bh = int32_t(float(h) * scale);\n"
-        "    const int32_t x = plat::settings_panel_open() ? (int32_t(g_sc_extent.width) - bw) / 2 : 28;\n"
-        "    const int32_t y = plat::settings_panel_open() ? (int32_t(g_sc_extent.height) - bh) / 2 : 24;\n"
+        "    int32_t x = 28;\n"
+        "    int32_t y = 24;\n"
+        "    if (plat::settings_panel_open()) {\n"
+        "        x = (int32_t(g_sc_extent.width) - bw) / 2;\n"
+        "        y = (int32_t(g_sc_extent.height) - bh) / 2;\n"
+        "    } else {\n"
+        "        const int32_t sw = int32_t(g_sc_extent.width);\n"
+        "        const int32_t sh = int32_t(g_sc_extent.height);\n"
+        "        const int32_t mx = 28;\n"
+        "        const int32_t my = 24;\n"
+        "#if defined(__PROSPERO__)\n"
+        "        const int pos = bayo3_ps5_hud_position();\n"
+        "#else\n"
+        "        const int pos = 0;\n"
+        "#endif\n"
+        "        switch (pos) {\n"
+        "            case 0: x = sw - bw - mx; y = my; break;\n"
+        "            case 1: x = (sw - bw) / 2; y = my; break;\n"
+        "            case 2: x = mx; y = my; break;\n"
+        "            case 3: x = mx; y = sh - bh - my; break;\n"
+        "            case 4: x = sw - bw - mx; y = sh - bh - my; break;\n"
+        "            default: x = sw - bw - mx; y = my; break;\n"
+        "        }\n"
+        "    }\n"
+        "    if (x < 0) x = 0;\n"
+        "    if (y < 0) y = 0;\n"
         "    bool blended = false;\n"
         "#if defined(__PROSPERO__)\n"
         "    blended = ps5_panel_alpha_blend(g_device, cb, dst.image, g_sc_format, g_sc_extent,\n"
@@ -1540,6 +1591,10 @@ __asm__(
         1,
     )
     fg_decl = (
+        "#if defined(__PROSPERO__)\n"
+        "extern \"C\" int bayo3_ps5_hud_position(void);\n"
+        "#endif\n"
+        "namespace nx::nvn {\n"
         "#if defined(__PROSPERO__)\n"
         "void ps5_framegen_reset();\n"
         "void ps5_framegen_maybe_present_mid(VkPhysicalDevice phys, VkDevice dev, VkQueue queue, uint32_t qfam,\n"
@@ -1565,7 +1620,7 @@ __asm__(
     )
     nvn_vk_patched = nvn_vk_patched.replace(
         "namespace nx::nvn {\n",
-        "namespace nx::nvn {\n" + fg_decl,
+        fg_decl,
         1,
     )
     staged_nvn_vk = stage_nvn / "nvn_vk.cpp"
@@ -1635,8 +1690,84 @@ __asm__(
     staged_scene_clock = stage_src / "b3_scene_clock.cpp"
     _write_if_changed(staged_scene_clock, sc_patched)
 
+    # Stage /app0 -> <data_root> read-only .ffpkg fallbacks for main.cpp (analysis/) and hle_fs.cpp (extract/romfs/)
+    main_src = (UPSTREAM_ROOT / "runtime/src/main.cpp").read_text(encoding="utf-8")
+    m_main_inc = '#include "platform.h"\n'
+    m_main_load = '    load_modules(mods, sizeof mods / sizeof mods[0], plat::data_root() + "/analysis");'
+    for marker in (m_main_inc, m_main_load):
+        if marker not in main_src:
+            raise RuntimeError(f"Expected marker {marker!r} not found in main.cpp")
+    main_patched = main_src.replace(
+        m_main_inc,
+        m_main_inc + "#if defined(__PROSPERO__)\n#include <unistd.h>\n#endif\n",
+        1,
+    ).replace(
+        m_main_load,
+        "#if defined(__PROSPERO__)\n"
+        '    const std::string analysis_dir = (access("/app0/analysis/main.bin", R_OK) == 0)\n'
+        '                                         ? std::string("/app0/analysis")\n'
+        '                                         : (plat::data_root() + "/analysis");\n'
+        "    load_modules(mods, sizeof mods / sizeof mods[0], analysis_dir);\n"
+        "#else\n"
+        '    load_modules(mods, sizeof mods / sizeof mods[0], plat::data_root() + "/analysis");\n'
+        "#endif",
+        1,
+    )
+    staged_main = stage_src / "main.cpp"
+    _write_if_changed(staged_main, main_patched)
+
+    hle_fs_src = (UPSTREAM_ROOT / "runtime/src/hle_fs.cpp").read_text(encoding="utf-8")
+    m_fs_dr = "fs::path data_root() { return fs::u8path(plat::data_root()); }"
+    m_fs_mount = (
+        "uint32_t mount(const std::string& name, const fs::path& p) {\n"
+        "    std::error_code ec;\n"
+        "    fs::create_directories(p, ec);\n"
+        "    if (ec) return host_error(ec.value());"
+    )
+    m_fs_rom = '    c.x[0] = mount(name, data_root() / "extract" / "romfs");'
+    m_fs_read = '    FILE* f = plat::fopen_utf8(utf8(data_root() / "extract" / "romfs" / fs::u8path(relative_to_romfs)), "rb");'
+    for marker in (m_fs_dr, m_fs_mount, m_fs_rom, m_fs_read):
+        if marker not in hle_fs_src:
+            raise RuntimeError(f"Expected marker {marker!r} not found in hle_fs.cpp")
+    hle_fs_patched = hle_fs_src.replace(
+        m_fs_dr,
+        m_fs_dr
+        + "\n\nfs::path resolve_romfs_root() {\n"
+        "#if defined(__PROSPERO__)\n"
+        "    std::error_code ec;\n"
+        '    const fs::path app0_romfs("/app0/extract/romfs");\n'
+        "    if (fs::is_directory(app0_romfs, ec) &&\n"
+        '        (fs::is_regular_file(app0_romfs / "core_000.pkz", ec) ||\n'
+        "         fs::directory_iterator(app0_romfs, ec) != fs::directory_iterator())) {\n"
+        "        return app0_romfs;\n"
+        "    }\n"
+        "#endif\n"
+        '    return data_root() / "extract" / "romfs";\n'
+        "}",
+        1,
+    ).replace(
+        m_fs_mount,
+        "uint32_t mount(const std::string& name, const fs::path& p) {\n"
+        "    std::error_code ec;\n"
+        "    if (!fs::is_directory(p, ec)) {\n"
+        "        fs::create_directories(p, ec);\n"
+        "        if (ec) return host_error(ec.value());\n"
+        "    }",
+        1,
+    ).replace(
+        m_fs_rom,
+        "    c.x[0] = mount(name, resolve_romfs_root());",
+        1,
+    ).replace(
+        m_fs_read,
+        "    FILE* f = plat::fopen_utf8(utf8(resolve_romfs_root() / fs::u8path(relative_to_romfs)), \"rb\");",
+        1,
+    )
+    staged_hle_fs = stage_src / "hle_fs.cpp"
+    _write_if_changed(staged_hle_fs, hle_fs_patched)
+
     all_objs: list[Path] = []
-    hot_nvn_units = set(staged_nvn_map.keys()) - {"runtime/src/nvn/nvn_caps.cpp"}
+    hot_nvn_units = set(staged_nvn_map.keys()) - {"runtime/src/nvn/nvn_caps.cpp", "runtime/src/nvn/nvn_shaders.cpp"}
     for rel in UPSTREAM_RUNTIME_SOURCES:
         if rel == "runtime/src/svc_opus.cpp":
             src = staged_opus
@@ -1646,6 +1777,10 @@ __asm__(
             src = staged_movie
         elif rel == "runtime/src/b3_scene_clock.cpp":
             src = staged_scene_clock
+        elif rel == "runtime/src/main.cpp":
+            src = staged_main
+        elif rel == "runtime/src/hle_fs.cpp":
+            src = staged_hle_fs
         elif rel in staged_nvn_map:
             src = staged_nvn_map[rel]
         else:
@@ -1812,6 +1947,59 @@ def link_and_sign_fself(sdk_root: Path, work_root: Path, objs: list[Path], out_d
     return eboot_bin
 
 
+def emit_ps5_title_support_files(sdk_root: Path, out_dir: Path, gen_root: Path | None = None) -> None:
+    """Emit PS5 title sce_module/libc.prx, sce_sys/param.json, and analysis/*.bin into *out_dir*."""
+    kit = sdk_root / "kit"
+    sce_mod_out = out_dir / "sce_module"
+    sce_sys_out = out_dir / "sce_sys"
+    sce_mod_out.mkdir(parents=True, exist_ok=True)
+    sce_sys_out.mkdir(parents=True, exist_ok=True)
+
+    libc_prx = kit / "title" / "sce_module" / "libc.prx"
+    if libc_prx.is_file():
+        shutil.copy2(libc_prx, sce_mod_out / "libc.prx")
+
+    param_tpl = kit / "title" / "sce_sys" / "param.json"
+    if param_tpl.is_file():
+        param = json.loads(param_tpl.read_text(encoding="utf-8-sig"))
+    else:
+        param = {
+            "ageLevel": {"default": 0},
+            "applicationCategoryType": 0,
+            "applicationDrmType": "free",
+            "attribute": 0,
+            "attribute2": 0,
+            "contentVersion": "01.000.000",
+            "downloadDataSize": 256,
+            "gameIntent": {"permittedIntents": [{"intentType": "launchActivity"}]},
+            "masterVersion": "01.00",
+            "requiredSystemSoftwareVersion": "0x0000000000000000",
+            "sdkVersion": "0x0000000000000000",
+            "versionFileUri": "",
+        }
+    param["titleId"] = "PPSA99204"
+    param["conceptId"] = "99204"
+    param["contentId"] = "UP9000-PPSA99204_00-PS5BAYO30000001"
+    param["attribute3"] = 0x140040
+    param.setdefault("kernel", {})["flexibleMemorySize"] = 1073741824
+    param["localizedParameters"] = {
+        "defaultLanguage": "en-US",
+        "en-US": {"titleName": "Bayonetta 3"},
+        "es-MX": {"titleName": "Bayonetta 3"},
+    }
+    (sce_sys_out / "param.json").write_text(json.dumps(param, indent=2) + "\n", encoding="utf-8")
+
+    if gen_root is not None:
+        analysis_src = gen_root / "analysis"
+        if analysis_src.is_dir():
+            analysis_dst = out_dir / "analysis"
+            analysis_dst.mkdir(parents=True, exist_ok=True)
+            for name in ("main.bin", "subsdk0.bin", "sdk.bin"):
+                src_bin = analysis_src / name
+                if src_bin.is_file():
+                    shutil.copy2(src_bin, analysis_dst / name)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build Bayonetta 3 PS5 (PPSA99204) FSELF from decrypted v1.2.0 dump.")
     ap.add_argument("--game-dir", type=Path, help="Path to decrypted Bayonetta 3 v1.2.0 dump (exefs/ + romfs/)")
@@ -1856,14 +2044,21 @@ def main(argv: list[str] | None = None) -> int:
         if audit_rc != 0:
             return audit_rc
 
-        prep_script = UPSTREAM_ROOT / "tools" / "prepare_bayonetta3.py"
+        from scripts.bayo3_preflight_audit import locate_exefs_romfs
+
         game_dir = args.game_dir.expanduser().resolve()
+        exefs_dir, romfs_dir = locate_exefs_romfs(game_dir)
+        if exefs_dir is None or romfs_dir is None:
+            print(f"ERROR: Could not locate exefs/ and romfs/ inside {game_dir}", file=sys.stderr)
+            return 2
+
+        prep_script = UPSTREAM_ROOT / "tools" / "prepare_bayonetta3.py"
         prep_cmd = [
             sys.executable,
             str(prep_script),
             "--generate",
-            "--exefs", str(game_dir / "exefs"),
-            "--romfs", str(game_dir / "romfs"),
+            "--exefs", str(exefs_dir),
+            "--romfs", str(romfs_dir),
             "--output", str(gen_root),
         ]
         print(f"[bayo3-ps5] Running AArch64->C++20 static lifter: {' '.join(prep_cmd)}")
@@ -1876,6 +2071,7 @@ def main(argv: list[str] | None = None) -> int:
     subprocess.run(["ninja", "-f", str(ninja_file), "-j", str(args.jobs)], check=True)
 
     eboot = link_and_sign_fself(sdk, work_root, objs, out_dir)
+    emit_ps5_title_support_files(sdk, out_dir, gen_root)
     print(f"[bayo3-ps5] SUCCESS: Signed Bayonetta 3 PS5 FSELF -> {eboot} ({eboot.stat().st_size / (1 << 20):.2f} MiB)")
     return 0
 

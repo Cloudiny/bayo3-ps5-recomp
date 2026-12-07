@@ -1,4 +1,4 @@
-# ps5-switch-recomp-template — Procedural PS5 artwork & 4K auto-fit cover/logo compositor.
+# bayo3-ps5-recomp — Umbran Triple-Moon procedural PS5 artwork & 4K auto-fit cover/logo compositor.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate clean procedural PS5 title artwork (icon0.png, pic0.png, pic1.png)."""
 
@@ -23,9 +23,10 @@ class ArtworkOptions:
     cover_zoom: float = 1.0          # 1.0 .. 2.5
     cover_offset_x: float = 0.0      # -0.5 .. +0.5
     cover_offset_y: float = 0.0      # -0.5 .. +0.5
-    logo_scale: float = 0.86         # 0.25 .. 1.0 (fraction of icon0 width; 0.52x on 16:9 pic0)
+    logo_scale: float = 0.86         # 0.25 .. 1.0 (fraction of icon0 width; 0.50x on 16:9 pic0)
     logo_offset_x: float = 0.0       # -0.5 .. +0.5
     logo_offset_y: float = 0.30      # -0.5 .. +0.5 (default lower-third on icon0)
+
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -35,13 +36,15 @@ ARTWORK_SPECS: dict[str, tuple[int, int]] = {
     "pic1.png": (1920, 1080),
 }
 
-# Deep obsidian / gold / emerald template palette (RGBA).
-PALETTE_BG_TOP = (11, 18, 16, 255)      # #0B1210
-PALETTE_BG_BOTTOM = (19, 32, 27, 255)   # #13201B
-PALETTE_GOLD = (245, 183, 0, 255)       # #F5B700
-PALETTE_AMBER = (217, 119, 6, 255)      # #D97706
-PALETTE_EMERALD = (46, 230, 166, 255)   # #2EE6A6
-PALETTE_CREAM = (244, 240, 224, 255)    # #F4F0E0
+# Umbran Triple-Moon palette (Obsidian / Amethyst Violet / Magenta Glow / Moonlit Gold).
+PALETTE_BG_TOP = (19, 8, 36, 255)        # #130824
+PALETTE_BG_BOTTOM = (7, 3, 15, 255)      # #07030F
+PALETTE_GOLD = (246, 216, 137, 255)      # #F6D889
+PALETTE_AMBER = (196, 155, 69, 255)      # #C49B45
+PALETTE_VIOLET = (157, 78, 221, 255)     # #9D4EDD
+PALETTE_MAGENTA = (224, 64, 251, 255)    # #E040FB
+PALETTE_EMERALD = PALETTE_VIOLET         # backwards-compat symbol alias
+PALETTE_CREAM = (247, 241, 255, 255)     # #F7F1FF
 
 
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
@@ -77,8 +80,8 @@ def _render_pure_python_banner(width: int, height: int, variant: str) -> bytes:
     """Fast scanline-based procedural PNG generator using only Python stdlib."""
     gold_px = bytes(PALETTE_GOLD)
     amber_px = bytes(PALETTE_AMBER)
-    emerald_px = bytes(PALETTE_EMERALD)
-    card_px = bytes((24, 42, 35, 255))
+    violet_px = bytes(PALETTE_VIOLET)
+    card_px = bytes((24, 12, 46, 255))
 
     border = max(4, min(width, height) // 64)
     accent_h = max(6, height // 40)
@@ -94,52 +97,108 @@ def _render_pure_python_banner(width: int, height: int, variant: str) -> bytes:
     rows: list[bytes] = []
     for y in range(height):
         t = y / max(1, height - 1)
-        if variant == "pic0.png":
-            bg = _lerp_rgba(PALETTE_BG_BOTTOM, PALETTE_BG_TOP, t)
-        else:
-            bg = _lerp_rgba(PALETTE_BG_TOP, PALETTE_BG_BOTTOM, t)
-
+        bg = (
+            _lerp_rgba(PALETTE_BG_BOTTOM, PALETTE_BG_TOP, t)
+            if variant == "pic0.png"
+            else _lerp_rgba(PALETTE_BG_TOP, PALETTE_BG_BOTTOM, t)
+        )
         if y < border or y >= height - border:
-            rows.append(gold_px * width)
-            continue
-        if border <= y < border + accent_h or height - border - accent_h <= y < height - border:
-            rows.append(gold_px * border + emerald_px * (width - 2 * border) + gold_px * border)
-            continue
-
-        row = bytearray(bg * width)
-        row[0 : border * 4] = gold_px * border
-        row[(width - border) * 4 : width * 4] = gold_px * border
-
-        if card_y0 <= y < card_y1:
-            if y < card_y0 + border or y >= card_y1 - border:
-                fill = amber_px
-            else:
-                fill = card_px
-            row[card_x0 * 4 : card_x1 * 4] = fill * (card_x1 - card_x0)
-            row[card_x0 * 4 : (card_x0 + border) * 4] = amber_px * border
-            row[(card_x1 - border) * 4 : card_x1 * 4] = amber_px * border
-
-        if emblem_y0 <= y < emblem_y1:
-            # Diagonal stylized gold/emerald accent inside the emblem box.
-            span = emblem_x1 - emblem_x0
-            shift = int((y - emblem_y0) * 0.4)
-            split = max(emblem_x0, min(emblem_x1, emblem_x0 + span // 2 + shift - (emblem_y1 - emblem_y0) // 5))
-            row[emblem_x0 * 4 : split * 4] = gold_px * (split - emblem_x0)
-            row[split * 4 : emblem_x1 * 4] = emerald_px * (emblem_x1 - split)
-
-        rows.append(bytes(row))
+            row = gold_px * width
+        elif y < border + accent_h or y >= height - border - accent_h:
+            row = amber_px * border + violet_px * (width - 2 * border) + amber_px * border
+        else:
+            row_buf = bytearray(bg * width)
+            if card_y0 <= y < card_y1:
+                row_buf[card_x0 * 4 : card_x1 * 4] = card_px * (card_x1 - card_x0)
+                if y < card_y0 + 3 or y >= card_y1 - 3:
+                    row_buf[card_x0 * 4 : card_x1 * 4] = gold_px * (card_x1 - card_x0)
+            if emblem_y0 <= y < emblem_y1:
+                row_buf[emblem_x0 * 4 : emblem_x1 * 4] = violet_px * (emblem_x1 - emblem_x0)
+            row_buf[0 : border * 4] = gold_px * border
+            row_buf[(width - border) * 4 : width * 4] = gold_px * border
+            row = bytes(row_buf)
+        rows.append(row)
 
     return _encode_png_rgba(width, height, rows)
 
 
+def _draw_umbran_triple_moon(draw, cx: int, cy: int, radius: int, *, draw_text_band: bool = True) -> None:
+    """Draw procedural Umbran Triple-Moon Seal in obsidian, amethyst, and moonlit gold."""
+    r_outer = radius
+    r_inner = int(r_outer * 0.80)
+    stroke_gold = max(3, r_outer // 18)
+    stroke_violet = max(2, r_outer // 24)
+
+    # Outer obsidian disc + moonlit gold circle + magenta-violet inner ring
+    draw.ellipse(
+        [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+        fill=(14, 7, 26, 240),
+        outline=PALETTE_GOLD,
+        width=stroke_gold,
+    )
+    draw.arc(
+        [cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner],
+        start=20,
+        end=340,
+        fill=PALETTE_VIOLET,
+        width=stroke_violet,
+    )
+
+    # Arcane crosshairs + diagonal diamond points
+    tick = int(r_outer * 0.92)
+    draw.line([(cx, cy - tick), (cx, cy + tick)], fill=(196, 155, 69, 130), width=max(1, stroke_violet // 2))
+    draw.line([(cx - tick, cy), (cx + tick, cy)], fill=(196, 155, 69, 130), width=max(1, stroke_violet // 2))
+
+    # Left and right flanking waxing/waning crescents
+    side_r = int(r_outer * 0.32)
+    side_dx = int(r_outer * 0.44)
+    for sign in (-1, 1):
+        scx = cx + sign * side_dx
+        draw.ellipse(
+            [scx - side_r, cy - side_r, scx + side_r, cy + side_r],
+            outline=PALETTE_VIOLET,
+            width=max(2, stroke_violet),
+        )
+        draw.arc(
+            [scx - int(side_r * 0.85), cy - int(side_r * 0.85), scx + int(side_r * 0.85), cy + int(side_r * 0.85)],
+            start=210 if sign < 0 else 30,
+            end=150 if sign < 0 else 330,
+            fill=PALETTE_GOLD,
+            width=max(2, stroke_violet),
+        )
+
+    # Central full/crescent witch-moon seal
+    c_r = int(r_outer * 0.40)
+    draw.ellipse(
+        [cx - c_r, cy - c_r, cx + c_r, cy + c_r],
+        fill=(32, 14, 58, 235),
+        outline=PALETTE_GOLD,
+        width=max(2, stroke_violet),
+    )
+    pts: list[tuple[float, float]] = []
+    for deg in range(-55, 120, 5):
+        rad = math.radians(deg)
+        pts.append((cx + math.cos(rad) * c_r * 0.72, cy + math.sin(rad) * c_r * 0.72))
+    for deg in range(115, -60, -5):
+        rad = math.radians(deg)
+        pts.append((cx - c_r * 0.22 + math.cos(rad) * c_r * 0.54, cy + math.sin(rad) * c_r * 0.54))
+    if len(pts) >= 3:
+        draw.polygon(pts, fill=PALETTE_GOLD, outline=PALETTE_AMBER)
+
+    if draw_text_band:
+        jewel_r = max(3, r_outer // 18)
+        for jx, jy in ((cx, cy - r_outer), (cx + r_outer, cy), (cx, cy + r_outer), (cx - r_outer, cy)):
+            draw.ellipse([jx - jewel_r, jy - jewel_r, jx + jewel_r, jy + jewel_r], fill=PALETTE_MAGENTA, outline=PALETTE_GOLD)
+
+
 def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
-    """Rich procedural PS5 title artwork via Pillow driven by port_config.json."""
+    """Rich procedural Umbran Triple-Moon PS5 artwork via Pillow driven by port_config.json."""
     from PIL import Image, ImageDraw, ImageFont
 
     img = Image.new("RGBA", (width, height), PALETTE_BG_TOP)
     draw = ImageDraw.Draw(img)
 
-    # Vertical dark jungle gradient.
+    # Vertical deep obsidian-amethyst gradient.
     top = PALETTE_BG_BOTTOM if variant == "pic0.png" else PALETTE_BG_TOP
     bot = PALETTE_BG_TOP if variant == "pic0.png" else PALETTE_BG_BOTTOM
     for y in range(height):
@@ -152,46 +211,26 @@ def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
         )
         draw.line([(0, y), (width, y)], fill=color)
 
-    # Subtle diagonal jungle-emerald energy rays.
+    # Subtle diagonal amethyst & magenta arcane beams.
     step = max(32, width // 14)
     for x in range(-height, width + height, step):
-        draw.line([(x, height), (x + height // 2, 0)], fill=(46, 230, 166, 24), width=max(2, width // 256))
+        draw.line([(x, height), (x + height // 2, 0)], fill=(157, 78, 221, 26), width=max(2, width // 256))
 
-    # Outer gold & emerald frame.
+    # Double-beveled gothic gold & amethyst frame.
     pad = max(8, min(width, height) // 48)
     draw.rectangle([pad, pad, width - pad - 1, height - pad - 1], outline=PALETTE_GOLD, width=max(3, pad // 3))
     inner = pad * 2
     draw.rectangle(
         [inner, inner, width - inner - 1, height - inner - 1],
-        outline=PALETTE_EMERALD,
+        outline=PALETTE_VIOLET,
         width=max(2, pad // 5),
     )
 
-    # Central banana-gold medallion arc.
-    cx, cy = width // 2, int(height * (0.44 if variant == "icon0.png" else 0.46))
-    r_outer = int(min(width, height) * 0.27)
-    r_inner = int(r_outer * 0.78)
-    draw.ellipse([cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer], fill=(19, 32, 27, 235), outline=PALETTE_GOLD, width=max(4, r_outer // 16))
-    draw.arc(
-        [cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner],
-        start=205,
-        end=25,
-        fill=PALETTE_EMERALD,
-        width=max(4, r_outer // 14),
-    )
+    # Central Umbran Triple-Moon medallion (pic1 stays backdrop-clean).
+    cx, cy = width // 2, int(height * (0.43 if variant == "icon0.png" else 0.44))
+    r_outer = int(min(width, height) * (0.28 if variant == "icon0.png" else 0.26))
+    _draw_umbran_triple_moon(draw, cx, cy, r_outer)
 
-    # Stylized crescent gold emblem inside medallion.
-    pts: list[tuple[float, float]] = []
-    for deg in range(-50, 115, 5):
-        rad = math.radians(deg)
-        pts.append((cx + math.cos(rad) * r_inner * 0.62, cy + math.sin(rad) * r_inner * 0.62))
-    for deg in range(110, -55, -5):
-        rad = math.radians(deg)
-        pts.append((cx - r_inner * 0.14 + math.cos(rad) * r_inner * 0.44, cy + math.sin(rad) * r_inner * 0.44))
-    if len(pts) >= 3:
-        draw.polygon(pts, fill=PALETTE_GOLD, outline=PALETTE_AMBER)
-
-    # Crisp typography using Pillow's built-in scalable default font.
     def _load_font(size: int):
         try:
             return ImageFont.load_default(size=size)
@@ -208,13 +247,13 @@ def _render_with_pillow(width: int, height: int, variant: str) -> bytes:
         subtitle = TITLE_ID
     elif variant == "pic0.png":
         headline = APP_TITLE.upper()
-        subtitle = f"PS5 NATIVE RECOMPILATION  |  {TITLE_ID}  |  RADV NAVI21"
+        subtitle = f"PS5 NATIVE RECOMPILATION  |  {TITLE_ID}  |  1440P 60 FPS"
     else:
         headline = f"{PORT_SLUG.upper()}-PS5-RECOMP"
-        subtitle = f"DUALSENSE  |  FSR 3.1  |  {TITLE_ID}"
+        subtitle = f"UMBRAN EDITION  |  DUALSENSE  |  {TITLE_ID}"
 
     draw.text((cx, int(height * 0.77)), headline, fill=PALETTE_CREAM, font=font_title, anchor="mm")
-    draw.text((cx, int(height * 0.87)), subtitle, fill=PALETTE_EMERALD, font=font_sub, anchor="mm")
+    draw.text((cx, int(height * 0.87)), subtitle, fill=PALETTE_GOLD, font=font_sub, anchor="mm")
 
     import io
 
@@ -348,7 +387,6 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
     written: dict[str, Path] = {}
     for filename, (width, height) in ARTWORK_SPECS.items():
         if cover_im is not None:
-            # On square icon0.png, frame slightly tighter around center focal subject.
             eff_zoom = options.cover_zoom * (1.06 if filename == "icon0.png" else 1.0)
             canvas = _fit_cover_image(
                 cover_im,
@@ -373,7 +411,6 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
                     add_bottom_vignette=True,
                 )
             elif filename == "pic0.png":
-                # 16:9 hero banner: place logo cleanly in lower-left / adjusted offset.
                 pic_ox = options.logo_offset_x if options.logo_offset_x != 0.0 else -0.26
                 pic_oy = options.logo_offset_y if options.logo_offset_y != 0.30 else 0.28
                 _overlay_logo(
@@ -384,7 +421,6 @@ def compose_custom_artwork(out_dir: Path, options: ArtworkOptions) -> dict[str, 
                     offset_y=pic_oy,
                     add_bottom_vignette=True,
                 )
-            # pic1.png stays clean full-bleed cover background without overlapping text.
 
         buf = io.BytesIO()
         canvas.save(buf, format="PNG", optimize=True)
@@ -425,4 +461,43 @@ def generate_port_artwork(
         target = out_path / filename
         target.write_bytes(data)
         written[filename] = target
+    return written
+
+
+def generate_umbran_builder_assets(assets_dir: Path) -> dict[str, Path]:
+    """Generate procedural builder GUI assets: builder-icon.png (256x256), check.png, chevron.png."""
+    from PIL import Image, ImageDraw
+
+    assets = Path(assets_dir)
+    assets.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+
+    # 1. builder-icon.png (256x256 Umbran Triple-Moon shield emblem with transparent corners)
+    icon_sz = 256
+    icon = Image.new("RGBA", (icon_sz, icon_sz), (0, 0, 0, 0))
+    idraw = ImageDraw.Draw(icon)
+    idraw.rounded_rectangle([10, 10, icon_sz - 11, icon_sz - 11], radius=48, fill=(14, 7, 26, 255), outline=PALETTE_GOLD, width=6)
+    idraw.rounded_rectangle([20, 20, icon_sz - 21, icon_sz - 21], radius=40, outline=PALETTE_VIOLET, width=3)
+    _draw_umbran_triple_moon(idraw, icon_sz // 2, icon_sz // 2, 84)
+    icon_path = assets / "builder-icon.png"
+    icon.save(icon_path, format="PNG", optimize=True)
+    written["builder-icon.png"] = icon_path
+
+    # 2. check.png (24x24 crisp Umbran obsidian-gold checkmark on transparent bg)
+    chk = Image.new("RGBA", (24, 24), (0, 0, 0, 0))
+    cdraw = ImageDraw.Draw(chk)
+    cdraw.line([(5, 12), (10, 17), (19, 7)], fill=(12, 8, 20, 255), width=4, joint="curve")
+    cdraw.line([(5, 12), (10, 17), (19, 7)], fill=PALETTE_GOLD, width=2, joint="curve")
+    chk_path = assets / "check.png"
+    chk.save(chk_path, format="PNG", optimize=True)
+    written["check.png"] = chk_path
+
+    # 3. chevron.png (24x24 downward moonlit-gold chevron on transparent bg)
+    chev = Image.new("RGBA", (24, 24), (0, 0, 0, 0))
+    vdraw = ImageDraw.Draw(chev)
+    vdraw.line([(6, 9), (12, 15), (18, 9)], fill=PALETTE_GOLD, width=3, joint="curve")
+    chev_path = assets / "chevron.png"
+    chev.save(chev_path, format="PNG", optimize=True)
+    written["chevron.png"] = chev_path
+
     return written

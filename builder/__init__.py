@@ -1,6 +1,6 @@
-# ps5-switch-recomp-template — Parameterized port configuration loader & builder package metadata.
+# bayo3-ps5-recomp — Parameterized port configuration loader & builder package metadata.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Shared port metadata loaded from port_config.json so new ports avoid mass hardcoded edits."""
+"""Shared port metadata loaded from port_config.json so ports stay self-contained."""
 
 from __future__ import annotations
 
@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.1.0"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_PORT_CONFIG: dict[str, Any] = {
     "slug": "port",
     "title": "Switch Port Template",
+    "display_title": "Switch Port (PS5)",
+    "version": __version__,
     "app_name": "PS5PortBuilder",
     "title_id": "PPSA99299",
     "upstream_repo": "upstream-pc-recomp",
@@ -28,6 +30,13 @@ DEFAULT_PORT_CONFIG: dict[str, Any] = {
     "scenario": "monolithic_platform",
     "code_base": "0x40000000",
     "flexible_memory_bytes": 1073741824,
+    "github_repo": "",
+    "github_url": "",
+    "gamebanana_game_id": 0,
+    "default_res": "2560x1440",
+    "default_fps_cap": 60,
+    "default_hud_pos": "top_right",
+    "supports_framegen": False,
 }
 
 
@@ -49,12 +58,14 @@ def load_port_config(project_root: Path = PROJECT_ROOT) -> dict[str, Any]:
     cfg.setdefault("xlate_bin", f"{slug}_xlate")
     cfg.setdefault("env_prefix", slug.upper().replace("-", "_"))
     cfg.setdefault("c_prefix", slug.replace("-", "_"))
+    cfg.setdefault("display_title", f"{cfg['title']} (PS5)")
     return cfg
 
 
 PORT_CONFIG: dict[str, Any] = load_port_config(PROJECT_ROOT)
 PORT_SLUG: str = str(PORT_CONFIG["slug"])
 APP_TITLE: str = str(PORT_CONFIG["title"])
+DISPLAY_TITLE: str = str(PORT_CONFIG["display_title"])
 APP_NAME: str = str(PORT_CONFIG["app_name"])
 TITLE_ID: str = str(PORT_CONFIG["title_id"])
 UPSTREAM_REPO_NAME: str = str(PORT_CONFIG["upstream_repo"])
@@ -65,6 +76,14 @@ XLATE_BIN_NAME: str = str(PORT_CONFIG["xlate_bin"])
 ENV_PREFIX: str = str(PORT_CONFIG["env_prefix"])
 C_PREFIX: str = str(PORT_CONFIG["c_prefix"])
 FLEXIBLE_MEMORY_BYTES: int = int(PORT_CONFIG.get("flexible_memory_bytes", 1073741824))
+GITHUB_REPO: str = str(PORT_CONFIG.get("github_repo", ""))
+GITHUB_URL: str = str(PORT_CONFIG.get("github_url", ""))
+GAMEBANANA_GAME_ID: int = int(PORT_CONFIG.get("gamebanana_game_id", 0) or 0)
+DEFAULT_RES: str = str(PORT_CONFIG.get("default_res", "2560x1440"))
+DEFAULT_FPS_CAP: int = int(PORT_CONFIG.get("default_fps_cap", 60))
+DEFAULT_HUD_POS: str = str(PORT_CONFIG.get("default_hud_pos", "top_right"))
+SUPPORTS_FRAMEGEN: bool = bool(PORT_CONFIG.get("supports_framegen", False))
+__version__ = str(PORT_CONFIG.get("version") or __version__)
 
 REMOTE_TITLE_ROOT = f"/data/homebrew/{TITLE_ID}"
 REMOTE_DATA_ROOT = f"/data/{DATA_SLUG}"
@@ -83,9 +102,16 @@ __all__ = [
     "APP_TITLE",
     "C_PREFIX",
     "DATA_SLUG",
+    "DEFAULT_FPS_CAP",
+    "DEFAULT_HUD_POS",
     "DEFAULT_PORT_CONFIG",
+    "DEFAULT_RES",
+    "DISPLAY_TITLE",
     "ENV_PREFIX",
     "FLEXIBLE_MEMORY_BYTES",
+    "GAMEBANANA_GAME_ID",
+    "GITHUB_REPO",
+    "GITHUB_URL",
     "INI_NAME",
     "PORT_CONFIG",
     "PORT_SLUG",
@@ -93,6 +119,7 @@ __all__ = [
     "REMOTE_DATA_ROOT",
     "REMOTE_TITLE_ROOT",
     "RUNTIME_LIB_NAME",
+    "SUPPORTS_FRAMEGEN",
     "TITLE_ID",
     "UPSTREAM_REPO_NAME",
     "XLATE_BIN_NAME",

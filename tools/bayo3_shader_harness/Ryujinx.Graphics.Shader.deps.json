@@ -1,0 +1,53 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v10.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "Ryujinx.Graphics.Shader/1.0.0": {
+        "dependencies": {
+          "Ryujinx.Common": "1.0.0.0",
+          "Spv.Generator": "1.0.0.0"
+        },
+        "runtime": {
+          "Ryujinx.Graphics.Shader.dll": {}
+        }
+      },
+      "Ryujinx.Common/1.0.0.0": {
+        "runtime": {
+          "Ryujinx.Common.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      },
+      "Spv.Generator/1.0.0.0": {
+        "runtime": {
+          "Spv.Generator.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "Ryujinx.Graphics.Shader/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Ryujinx.Common/1.0.0.0": {
+      "type": "reference",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Spv.Generator/1.0.0.0": {
+      "type": "reference",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

@@ -33,7 +33,20 @@ SUPPORTED_FILE_SUFFIXES: tuple[str, ...] = (
     NUP_SUFFIXES + ENCRYPTED_SWITCH_SUFFIXES + ARCHIVE_SUFFIXES
 )
 
-EXEFS_REQUIRED: tuple[str, ...] = ("main", "sdk", "rtld", "main.npdm")
+EXEFS_REQUIRED: tuple[str, ...] = ("main", "sdk", "main.npdm")
+
+
+def _find_child_ci(parent: Path, name: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    exact = parent / name
+    if exact.is_dir():
+        return exact
+    low = name.lower()
+    for child in parent.iterdir():
+        if child.is_dir() and child.name.lower() == low:
+            return child
+    return None
 
 
 def _normalized_suffix(path: Path) -> str:
@@ -49,8 +62,11 @@ def is_supported_game_file(path: Path) -> bool:
     return _normalized_suffix(path) in SUPPORTED_FILE_SUFFIXES
 
 
-def _is_exefs_dir(d: Path) -> bool:
-    return d.is_dir() and all((d / name).is_file() for name in EXEFS_REQUIRED)
+def _is_exefs_dir(d: Path | None) -> bool:
+    if d is None or not d.is_dir():
+        return False
+    files = {p.name.lower(): p for p in d.iterdir() if p.is_file()}
+    return all(req in files for req in EXEFS_REQUIRED)
 
 
 def _update_sort_key(path: Path) -> tuple[int, str]:
@@ -61,19 +77,19 @@ def _update_sort_key(path: Path) -> tuple[int, str]:
 
 
 def locate_extracted_dump(root: Path, max_depth: int = 3) -> Path | None:
-    """Find a directory containing ``exefs/{main,sdk,rtld,main.npdm}`` under *root*.
+    """Find a directory containing ``exefs/{main,sdk,main.npdm}`` (case-insensitive) under *root*.
 
     Prefers the highest-version ``updates/<ver>/exefs`` over ``base/exefs`` so
     `.ffpkg` staging always matches the updated ExeFS compiled into ``eboot.bin``.
     """
     if not root.is_dir():
         return None
-    updates_dir = root / "updates"
-    if updates_dir.is_dir():
+    updates_dir = _find_child_ci(root, "updates")
+    if updates_dir is not None:
         for upd in sorted((p for p in updates_dir.iterdir() if p.is_dir()), key=_update_sort_key, reverse=True):
-            if _is_exefs_dir(upd / "exefs"):
+            if _is_exefs_dir(_find_child_ci(upd, "exefs")):
                 return upd
-    if _is_exefs_dir(root / "exefs"):
+    if _is_exefs_dir(_find_child_ci(root, "exefs")):
         return root
     queue: list[tuple[Path, int]] = [(root, 0)]
     while queue:
@@ -88,9 +104,9 @@ def locate_extracted_dump(root: Path, max_depth: int = 3) -> Path | None:
         for child in children:
             if child.name.lower() == "updates":
                 for upd in sorted((p for p in child.iterdir() if p.is_dir()), key=_update_sort_key, reverse=True):
-                    if _is_exefs_dir(upd / "exefs"):
+                    if _is_exefs_dir(_find_child_ci(upd, "exefs")):
                         return upd
-            if _is_exefs_dir(child / "exefs"):
+            if _is_exefs_dir(_find_child_ci(child, "exefs")):
                 return child
             queue.append((child, depth + 1))
     return None
@@ -297,7 +313,7 @@ def resolve_game_source(
                 log_cb=log_cb,
             )
         raise RuntimeError(
-            f"Extracted '{src.name}' into {extract_root}, but no valid exefs/ (main, sdk, rtld, main.npdm) was found."
+            f"Extracted '{src.name}' into {extract_root}, but no valid exefs/ (main, sdk, main.npdm) was found."
         )
 
     stamp_path.write_text(json.dumps(want_stamp, indent=2), encoding="utf-8")

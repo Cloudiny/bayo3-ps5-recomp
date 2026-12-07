@@ -98,19 +98,34 @@ int vulkan_create_surface(void *instance_ptr, void * /*native_window*/, uint64_t
     std::vector<VkDisplayModePropertiesKHR> modes(mode_count);
     pfn_get_modes(pd, display, &mode_count, modes.data());
 
-    /* Prefer 119.88/120 Hz if requested via BAYO3_120HZ=1, else 1080p/4K 60 Hz */
+    /* Prefer 119.88/120 Hz if requested via BAYO3_120HZ=1, else 1440p/4K/1080p 60 Hz */
     const char *env_120 = std::getenv("BAYO3_120HZ");
     const bool want_120 = env_120 && env_120[0] == '1';
     const char *env_res = std::getenv("BAYO3_DISPLAY_HEIGHT");
-    const uint32_t want_h = (env_res && std::atoi(env_res) >= 720) ? static_cast<uint32_t>(std::atoi(env_res)) : 1080u;
+    const uint32_t want_h = (env_res && std::atoi(env_res) >= 720) ? static_cast<uint32_t>(std::atoi(env_res)) : 1440u;
 
     const VkDisplayModePropertiesKHR *best = &modes[0];
     int best_score = -1;
     for (const auto &m : modes) {
         const uint32_t hz = round_mhz_to_hz(m.parameters.refreshRate);
+        const uint32_t mh = m.parameters.visibleRegion.height;
         int score = 0;
-        if (m.parameters.visibleRegion.height == want_h) score += 100;
-        else if (m.parameters.visibleRegion.height == 1080u) score += 60;
+        if (want_h == 2160u) {
+            if (mh == 2160u) score += 100;
+            else if (mh == 1440u) score += 80;
+            else if (mh == 1080u) score += 60;
+        } else if (want_h == 1440u) {
+            if (mh == 1440u) score += 100;
+            else if (mh == 2160u) score += 80;
+            else if (mh == 1080u) score += 60;
+        } else if (want_h == 1080u) {
+            if (mh == 1080u) score += 100;
+            else if (mh == 2160u) score += 80;
+            else if (mh == 1440u) score += 40;
+        } else {
+            if (mh == want_h) score += 100;
+            else if (mh == 1080u) score += 60;
+        }
         if (want_120 && hz >= 119u) score += 50;
         else if (!want_120 && hz >= 59u && hz <= 61u) score += 50;
         else if (hz >= 59u) score += 20;

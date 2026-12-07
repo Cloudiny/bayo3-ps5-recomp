@@ -1,4 +1,4 @@
-# ps5-switch-recomp-template — Full, save-safe, incremental PS5 FTP deployer.
+# bayo3-ps5-recomp — Full, save-safe, incremental PS5 FTP deployer & Mods CRUD.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Save-safe incremental FTP deployer supporting /data, /mnt/ext1, /mnt/ext0, and /mnt/usb0."""
 
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ftplib
 import posixpath
+import sys
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -25,14 +26,20 @@ from builder import (
     XLATE_BIN_NAME,
 )
 
-DEFAULT_TITLE_DIR = PROJECT_ROOT / "out" / f"{TITLE_ID}-vulkan"
+SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from bayo3_preflight_audit import locate_exefs_romfs  # noqa: E402
+
+DEFAULT_TITLE_DIR = PROJECT_ROOT / "out" / TITLE_ID
 PROMPTS_DIR_NAMES: dict[str, str] = {
     "western": "romfs-patches-ps",
     "nintendo": "romfs-patches-ps-nintendo",
 }
 DEFAULT_PROMPTS_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["western"]
 DEFAULT_PROMPTS_NINTENDO_DIR = PROJECT_ROOT / "build" / PROMPTS_DIR_NAMES["nintendo"]
-DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "shader-cache"
+DEFAULT_SHADER_CACHE_DIR = PROJECT_ROOT / "build" / "spirv"
 DATA_ROOT_MARKER_NAME = f"{PORT_SLUG}_data_root.txt"
 
 SUPPORTED_STORAGE_ROOTS: tuple[str, ...] = (
@@ -59,8 +66,10 @@ ALWAYS_UPLOAD_NAMES: frozenset[str] = frozenset(
     {
         f"{XLATE_BIN_NAME}.id",
         INI_NAME,
+        "language.txt",
         DATA_ROOT_MARKER_NAME,
         "param.json",
+        "results.tsv",
         "manifest.tsv",
         "pipeline_seed.tsv",
     }
@@ -78,7 +87,7 @@ RUNTIME_BUILD_PATHS: frozenset[str] = frozenset(
 STAGED_UPLOAD_PATHS: frozenset[str] = frozenset(
     f"{root}/{DATA_SLUG}/{member}"
     for root in SUPPORTED_STORAGE_ROOTS
-    for member in ("game/romfs/romfs.bin", "shader-cache/shader-cache.pack")
+    for member in ("game/romfs/romfs.bin", "shader-cache/shader-cache.pack", "spirv/results.tsv")
 )
 
 
@@ -115,15 +124,12 @@ def planned_dirs_for_storage(storage_root: str | None = "/data") -> tuple[str, .
     return (
         data_root,
         f"{data_root}/logs",
-        f"{data_root}/mesa-cache",
-        f"{data_root}/shader-cache",
-        f"{data_root}/romfs-patches-ps",
-        f"{data_root}/romfs-patches-ps-nintendo",
+        f"{data_root}/analysis",
+        f"{data_root}/spirv",
         f"{data_root}/mods",
-        f"{data_root}/game",
-        f"{data_root}/game/exefs",
-        f"{data_root}/game/romfs",
-        f"{data_root}/aoc-0",
+        f"{data_root}/extract",
+        f"{data_root}/extract/romfs",
+        f"{data_root}/user",
         f"{data_root}/saves",
         title_root,
         f"{title_root}/sce_module",
@@ -216,7 +222,7 @@ def should_skip_by_size(
 
 
 class ProtectedSavePathError(PermissionError, ValueError):
-    """Raised when an operation attempts to write or delete inside ``<storage>/<data_slug>/saves/``."""
+    """Raised when an operation attempts to write or delete PS5 save files or user profiles."""
 
 
 @dataclass
@@ -255,19 +261,30 @@ def assert_safe_remote(remote_path: str) -> str:
 
 
 def is_protected_save_path(remote_path: str) -> bool:
-    """Return True if *remote_path* targets ``<storage>/<data_slug>/saves`` or anything inside it."""
+    """Return True if *remote_path* targets protected saves or user profile state on any drive.
+
+    Protects:
+      - ``<data_root>/saves`` and anything under it
+      - ``<data_root>/user/save*`` (e.g. ``user/save``, ``user/save/slot0.dat``)
+      - ``<data_root>/user/users.txt`` and ``<data_root>/users.txt``
+    """
     norm = assert_safe_remote(remote_path)
-    return any(
-        norm == save_prefix or norm.startswith(save_prefix + "/")
-        for save_prefix in PROTECTED_SAVE_PREFIXES
-    )
+    for root in SUPPORTED_STORAGE_ROOTS:
+        _, data_root = storage_paths(root)
+        if norm == f"{data_root}/saves" or norm.startswith(f"{data_root}/saves/"):
+            return True
+        if norm in (f"{data_root}/users.txt", f"{data_root}/user/users.txt"):
+            return True
+        if norm == f"{data_root}/user/save" or norm.startswith(f"{data_root}/user/save"):
+            return True
+    return False
 
 
 def _assert_writable_remote(remote_path: str) -> str:
     norm = assert_safe_remote(remote_path)
     if is_protected_save_path(norm):
         raise ProtectedSavePathError(
-            f"Refusing to write or delete under protected save directory: {norm!r}"
+            f"Refusing to write or delete protected save path: {norm!r}"
         )
     return norm
 
@@ -324,12 +341,20 @@ class PortFullFtpDeployer:
         return self._ftp
 
     def mkdir_p(self, remote_dir: str) -> None:
-        """Create *remote_dir* starting from its allowed prefix without touching protected paths."""
+        """Create *remote_dir* starting from its allowed prefix without writing inside save trees."""
         norm = assert_safe_remote(remote_dir)
-        if any(norm.startswith(save_prefix + "/") for save_prefix in PROTECTED_SAVE_PREFIXES):
-            raise ProtectedSavePathError(
-                f"Refusing to create subdirectories inside protected save path: {norm!r}"
-            )
+        for save_prefix in PROTECTED_SAVE_PREFIXES:
+            if norm.startswith(save_prefix + "/"):
+                raise ProtectedSavePathError(
+                    f"Refusing to create subdirectories inside protected save path: {norm!r}"
+                )
+        for root in SUPPORTED_STORAGE_ROOTS:
+            _, data_root = storage_paths(root)
+            if norm == f"{data_root}/user/save" or norm.startswith(f"{data_root}/user/save"):
+                raise ProtectedSavePathError(
+                    f"Refusing to create directories under protected save path: {norm!r}"
+                )
+
         prefix = _matching_prefix(norm)
         ftp = self._require_ftp()
 
@@ -363,10 +388,11 @@ class PortFullFtpDeployer:
 
     def chmod_777(self, remote_path: str) -> None:
         safe = assert_safe_remote(remote_path)
-        if any(safe.startswith(save_prefix + "/") for save_prefix in PROTECTED_SAVE_PREFIXES):
-            raise ProtectedSavePathError(
-                f"Refusing to chmod inside protected save directory: {safe!r}"
-            )
+        for save_prefix in PROTECTED_SAVE_PREFIXES:
+            if safe.startswith(save_prefix + "/"):
+                raise ProtectedSavePathError(
+                    f"Refusing to chmod inside protected save directory: {safe!r}"
+                )
         ftp = self._require_ftp()
         try:
             ftp.sendcmd(f"SITE CHMOD 777 {safe}")
@@ -452,6 +478,8 @@ class PortFullFtpDeployer:
 def _collect_tree_uploads(
     local_root: Path,
     remote_root: str,
+    *,
+    predicate: Callable[[Path], bool] | None = None,
 ) -> tuple[list[str], list[tuple[Path, str]]]:
     """Collect subdirectories and file upload pairs under *local_root*."""
     if not local_root.is_dir():
@@ -460,7 +488,10 @@ def _collect_tree_uploads(
     uploads: list[tuple[Path, str]] = []
     seen_dirs: set[str] = set()
     for path in sorted(local_root.rglob("*")):
-        if not path.is_file():
+        real_path = path.resolve(strict=True) if path.is_symlink() else path
+        if not real_path.is_file():
+            continue
+        if predicate is not None and not predicate(real_path):
             continue
         rel = path.relative_to(local_root).as_posix()
         remote_file = _assert_writable_remote(f"{remote_root}/{rel}")
@@ -468,21 +499,21 @@ def _collect_tree_uploads(
         if remote_parent not in seen_dirs:
             seen_dirs.add(remote_parent)
             extra_dirs.append(remote_parent)
-        uploads.append((path, remote_file))
+        uploads.append((real_path, remote_file))
     return extra_dirs, uploads
 
 
-def _find_latest_update_subdir(game_dir: Path, subname: str) -> Path | None:
-    updates = game_dir / "updates"
-    if updates.is_dir():
-        cands = sorted(
-            (d / subname for d in updates.iterdir() if d.is_dir() and (d / subname).is_dir()),
-            key=lambda p: p.parent.name,
-        )
-        if cands:
-            return cands[-1]
-    direct = game_dir / subname
-    return direct if direct.is_dir() else None
+def _find_child_ci(parent: Path, name: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    exact = parent / name
+    if exact.is_dir():
+        return exact
+    low = name.lower()
+    for child in parent.iterdir():
+        if child.is_dir() and child.name.lower() == low:
+            return child
+    return None
 
 
 def _build_full_upload_plan(
@@ -500,6 +531,7 @@ def _build_full_upload_plan(
     include_game: bool = True,
 ) -> tuple[list[str], list[tuple[Path, str]]]:
     """Build directory creation list and ordered upload plan with ``param.json`` strictly LAST."""
+    _ = prompts_dir, prompts_layout, include_prompts
     title_root, data_root = storage_paths(storage_root)
     eboot = title_dir / "eboot.bin"
     libc_prx = title_dir / "sce_module" / "libc.prx"
@@ -549,90 +581,56 @@ def _build_full_upload_plan(
             upload_ini.write_text(rewritten, encoding="utf-8", newline="\n")
         plan.append((upload_ini, _assert_writable_remote(f"{data_root}/{INI_NAME}")))
 
-    romfs_idx = title_dir / "romfs-index.bin"
-    if romfs_idx.is_file():
-        plan.append((romfs_idx, _assert_writable_remote(f"{data_root}/romfs-index.bin")))
+    lang_path = title_dir / "language.txt"
+    if lang_path.is_file():
+        plan.append((lang_path, _assert_writable_remote(f"{data_root}/language.txt")))
 
-    aoc_idx = title_dir / "aoc-0" / "aoc-index.bin"
-    if aoc_idx.is_file():
-        plan.append((aoc_idx, _assert_writable_remote(f"{data_root}/aoc-0/aoc-index.bin")))
-
-    if include_game:
-        aoc_romfs_bin = title_dir / "aoc-0" / "romfs.bin"
-        if aoc_romfs_bin.is_file():
-            plan.append((aoc_romfs_bin, _assert_writable_remote(f"{data_root}/aoc-0/romfs.bin")))
-
-    if include_prompts and prompts_dir is not None and Path(prompts_dir).is_dir():
-        resolved_prompts = Path(prompts_dir)
-        remote_prompts_name = (
-            PROMPTS_DIR_NAMES["nintendo"]
-            if prompts_layout == "nintendo" or resolved_prompts.name == PROMPTS_DIR_NAMES["nintendo"]
-            else prompts_dir_name_for_layout(prompts_layout)
-        )
-        extra_dirs, prompt_uploads = _collect_tree_uploads(
-            resolved_prompts,
-            f"{data_root}/{remote_prompts_name}",
+    analysis_dir = title_dir / "analysis"
+    if analysis_dir.is_dir():
+        extra_dirs, ana_uploads = _collect_tree_uploads(
+            analysis_dir,
+            f"{data_root}/analysis",
+            predicate=lambda p: p.suffix.lower() == ".bin",
         )
         dirs.extend(extra_dirs)
-        plan.extend(prompt_uploads)
+        plan.extend(ana_uploads)
 
     if include_shaders:
-        resolved_shaders: Path | None = None
-        if shader_cache_dir is not None and Path(shader_cache_dir).is_dir():
-            resolved_shaders = Path(shader_cache_dir)
-        title_shaders = title_dir / "shader-cache"
-        if (resolved_shaders is None or not (resolved_shaders / "shader-cache.pack").is_file()) and (
-            title_shaders / "shader-cache.pack"
-        ).is_file():
-            resolved_shaders = title_shaders
-        if resolved_shaders is not None and resolved_shaders.is_dir():
+        spirv_candidates = []
+        if shader_cache_dir is not None:
+            sc = Path(shader_cache_dir)
+            spirv_candidates.extend([sc, sc / "spirv"])
+        spirv_candidates.extend([title_dir / "spirv", title_dir / "shader-cache"])
+        resolved_spirv = next(
+            (
+                cand
+                for cand in spirv_candidates
+                if cand.is_dir() and ((cand / "results.tsv").is_file() or any(cand.glob("*.spv")))
+            ),
+            None,
+        )
+        if resolved_spirv is not None:
             extra_dirs, shader_uploads = _collect_tree_uploads(
-                resolved_shaders,
-                f"{data_root}/shader-cache",
+                resolved_spirv,
+                f"{data_root}/spirv",
+                predicate=lambda p: p.name == "results.tsv" or p.suffix.lower() == ".spv",
             )
             dirs.extend(extra_dirs)
             plan.extend(shader_uploads)
 
     if include_game:
-        staged_game = title_dir / "game"
-        staged_exefs = staged_game / "exefs"
-        staged_romfs_bin = staged_game / "romfs" / "romfs.bin"
-        if staged_exefs.is_dir():
-            extra_dirs, exefs_uploads = _collect_tree_uploads(
-                staged_exefs,
-                f"{data_root}/game/exefs",
+        staged_romfs = title_dir / "extract" / "romfs"
+        romfs_src: Path | None = staged_romfs if staged_romfs.is_dir() else None
+        if romfs_src is None and game_dir is not None and Path(game_dir).is_dir():
+            _, located_romfs = locate_exefs_romfs(Path(game_dir))
+            romfs_src = located_romfs or _find_child_ci(Path(game_dir), "romfs")
+        if romfs_src is not None and romfs_src.is_dir():
+            extra_dirs, romfs_uploads = _collect_tree_uploads(
+                romfs_src,
+                f"{data_root}/extract/romfs",
             )
             dirs.extend(extra_dirs)
-            plan.extend(exefs_uploads)
-        if staged_romfs_bin.is_file():
-            plan.append(
-                (staged_romfs_bin, _assert_writable_remote(f"{data_root}/game/romfs/romfs.bin"))
-            )
-        elif game_dir is not None and Path(game_dir).is_dir():
-            gd = Path(game_dir)
-            exefs_sub = _find_latest_update_subdir(gd, "exefs")
-            if not staged_exefs.is_dir() and exefs_sub is not None:
-                extra_dirs, exefs_uploads = _collect_tree_uploads(
-                    exefs_sub,
-                    f"{data_root}/game/exefs",
-                )
-                dirs.extend(extra_dirs)
-                plan.extend(exefs_uploads)
-            romfs_sub = _find_latest_update_subdir(gd, "romfs") or (gd / "romfs")
-            if (romfs_sub / "romfs.bin").is_file():
-                plan.append(
-                    (
-                        romfs_sub / "romfs.bin",
-                        _assert_writable_remote(f"{data_root}/game/romfs/romfs.bin"),
-                    )
-                )
-            elif romfs_sub.is_dir():
-                extra_dirs, romfs_uploads = _collect_tree_uploads(
-                    romfs_sub,
-                    f"{data_root}/game/romfs",
-                )
-                dirs.extend(extra_dirs)
-                plan.extend(romfs_uploads)
+            plan.extend(romfs_uploads)
 
     # param.json MUST be uploaded strictly LAST so shadowmount activates a complete bundle.
     plan.append((param_json, _assert_writable_remote(f"{title_root}/sce_sys/param.json")))
@@ -664,11 +662,6 @@ def deploy_full_title(
     resolved_storage = normalize_storage_root(storage_root)
     title_root, _ = storage_paths(resolved_storage)
     resolved_title = Path(title_dir)
-    resolved_prompts = (
-        default_prompts_dir(prompts_layout)
-        if prompts_dir == DEFAULT_PROMPTS_DIR and prompts_layout == "nintendo"
-        else prompts_dir
-    )
 
     with tempfile.TemporaryDirectory(prefix=f"{PORT_SLUG}_ps5_deploy_") as tmp_dir_str:
         dirs, plan = _build_full_upload_plan(
@@ -676,7 +669,7 @@ def deploy_full_title(
             storage_root=resolved_storage,
             stage_dir=Path(tmp_dir_str),
             port_ini=port_ini,
-            prompts_dir=resolved_prompts,
+            prompts_dir=prompts_dir,
             prompts_layout=prompts_layout,
             shader_cache_dir=shader_cache_dir,
             game_dir=game_dir,
@@ -781,3 +774,176 @@ def deploy_ffpkg(
         _log(f"upload .ffpkg ({size / (1024**3):.2f} GiB): {remote_path}")
         uploaded = [deployer.upload_file(local_ffpkg, remote_path, blocksize=1024 * 1024)]
     return DeployResult(uploaded=uploaded, skipped=[], dirs=[remote_dir], dry_run=False)
+
+
+# ---- FTP Mods CRUD (strictly confined under <data_root>/mods/) ----
+
+def _sanitize_mod_name(mod_name: str) -> str:
+    clean = (mod_name or "").strip()
+    if (
+        not clean
+        or clean in (".", "..")
+        or "/" in clean
+        or "\\" in clean
+        or "\x00" in clean
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
+        raise ValueError(f"Unsafe or empty mod directory name: {mod_name!r}")
+    return clean
+
+
+def _mods_root(storage_root: str) -> str:
+    _, data_root = storage_paths(storage_root)
+    return _assert_writable_remote(f"{data_root}/mods")
+
+
+def _parse_ftp_list_entries(lines: list[str]) -> list[tuple[str, bool]]:
+    entries: list[tuple[str, bool]] = []
+    for line in lines:
+        cols = line.split(None, 8)
+        if len(cols) < 9:
+            continue
+        name = cols[8].strip()
+        if name in (".", "..") or not name:
+            continue
+        is_dir = line.lstrip().startswith("d")
+        entries.append((name, is_dir))
+    return entries
+
+
+def list_remote_mods(
+    host: str,
+    port: int = 2121,
+    *,
+    storage_root: str = "/data",
+    ftp_factory: Callable[[], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """List installed mod entries inside ``<data_root>/mods/`` over passive FTP."""
+    mods_root = _mods_root(storage_root)
+    results: list[dict[str, Any]] = []
+    with PortFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
+        ftp = deployer._require_ftp()
+        try:
+            if hasattr(ftp, "mlsd"):
+                try:
+                    for name, facts in ftp.mlsd(mods_root):
+                        if name in (".", "..") or not name:
+                            continue
+                        ftype = str(facts.get("type", "")).lower()
+                        if ftype in ("cdir", "pdir"):
+                            continue
+                        results.append(
+                            {
+                                "name": name,
+                                "remote_path": _assert_writable_remote(f"{mods_root}/{name}"),
+                                "is_dir": ftype == "dir",
+                            }
+                        )
+                    return sorted(results, key=lambda item: item["name"].lower())
+                except ftplib.error_perm:
+                    pass
+            lines: list[str] = []
+            ftp.retrlines(f"LIST {mods_root}", lines.append)
+            for name, is_dir in _parse_ftp_list_entries(lines):
+                results.append(
+                    {
+                        "name": name,
+                        "remote_path": _assert_writable_remote(f"{mods_root}/{name}"),
+                        "is_dir": is_dir,
+                    }
+                )
+        except ftplib.error_perm:
+            return []
+    return sorted(results, key=lambda item: item["name"].lower())
+
+
+def upload_mod_folder(
+    host: str,
+    mod_dir: Path,
+    mod_name: str | None = None,
+    *,
+    port: int = 2121,
+    storage_root: str = "/data",
+    progress_cb: Callable[[str], None] | None = None,
+    ftp_factory: Callable[[], Any] | None = None,
+) -> list[str]:
+    """Upload a local staged mod directory into ``<data_root>/mods/<mod_name>/``."""
+    src_root = Path(mod_dir).resolve()
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"Mod folder does not exist: {src_root}")
+    safe_name = _sanitize_mod_name(mod_name or src_root.name)
+    mods_root = _mods_root(storage_root)
+    remote_mod_root = _assert_writable_remote(f"{mods_root}/{safe_name}")
+
+    def _log(msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(msg)
+
+    extra_dirs, uploads = _collect_tree_uploads(src_root, remote_mod_root)
+    if not uploads:
+        raise ValueError(f"No mod files found inside {src_root}")
+
+    uploaded: list[str] = []
+    with PortFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
+        for d in [mods_root, remote_mod_root, *extra_dirs]:
+            deployer.mkdir_p(d)
+            deployer.chmod_777(d)
+        for local_file, remote_file in uploads:
+            _log(f"upload mod file -> {remote_file}")
+            uploaded.append(deployer.upload_file(local_file, remote_file, blocksize=512 * 1024))
+    return uploaded
+
+
+def _delete_ftp_tree(ftp: Any, target_dir: str, *, required_prefix: str) -> int:
+    safe_dir = _assert_writable_remote(target_dir)
+    if safe_dir != required_prefix and not safe_dir.startswith(required_prefix + "/"):
+        raise ValueError(f"Refusing FTP delete outside mod directory {required_prefix!r}: {safe_dir!r}")
+    removed = 0
+    lines: list[str] = []
+    try:
+        ftp.retrlines(f"LIST {safe_dir}", lines.append)
+    except ftplib.error_perm:
+        return 0
+    for name, is_dir in _parse_ftp_list_entries(lines):
+        if "/" in name or "\\" in name or name in (".", ".."):
+            continue
+        child = _assert_writable_remote(f"{safe_dir}/{name}")
+        if is_dir:
+            removed += _delete_ftp_tree(ftp, child, required_prefix=required_prefix)
+            try:
+                ftp.rmd(child)
+                removed += 1
+            except ftplib.error_perm:
+                pass
+        else:
+            ftp.delete(child)
+            removed += 1
+    return removed
+
+
+def delete_remote_mod(
+    host: str,
+    mod_name: str,
+    *,
+    port: int = 2121,
+    storage_root: str = "/data",
+    ftp_factory: Callable[[], Any] | None = None,
+) -> int:
+    """Recursively remove ``<data_root>/mods/<mod_name>`` over passive FTP."""
+    safe_name = _sanitize_mod_name(mod_name)
+    mods_root = _mods_root(storage_root)
+    target = _assert_writable_remote(f"{mods_root}/{safe_name}")
+    removed = 0
+    with PortFullFtpDeployer(host=host.strip(), port=port, ftp_factory=ftp_factory) as deployer:
+        ftp = deployer._require_ftp()
+        removed += _delete_ftp_tree(ftp, target, required_prefix=target)
+        try:
+            ftp.rmd(target)
+            removed += 1
+        except ftplib.error_perm:
+            try:
+                ftp.delete(target)
+                removed += 1
+            except ftplib.error_perm:
+                pass
+    return removed

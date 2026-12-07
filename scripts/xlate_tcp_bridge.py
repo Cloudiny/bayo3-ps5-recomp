@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# ps5-switch-recomp-template — Dev-only TCP bridge forwarding PS5 plat_child_start() to host totk_xlate --serve.
+# bayo3-ps5-recomp — Dev-only TCP bridge forwarding PS5 plat_child_start() to host shader xlate --serve.
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Dev TCP bridge for live PS5 shader discovery (Golden Rule Stage 2 -> 0-miss offline lock)."""
 
@@ -127,7 +127,7 @@ def _connect_worker(host: str, port: int, xlate_exe: Path, worker_id: int) -> No
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="TCP bridge for live PS5 shader translation.")
-    ap.add_argument("--xlate", type=Path, required=True, help="Path to host totk_xlate executable")
+    ap.add_argument("--xlate", type=Path, required=True, help="Path to host shader xlate executable")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=19113)
     ap.add_argument("--connect", default=None, help="Outbound connect mode: <ps5_ip>:<port> (matches listen://<port>)")

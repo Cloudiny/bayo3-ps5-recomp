@@ -61,34 +61,51 @@ def verify_pkz_header(pkz_path: Path) -> dict[str, Any]:
     }
 
 
+def _find_dir_ci(parent: Path, name_lower: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    exact = parent / name_lower
+    if exact.is_dir():
+        return exact
+    try:
+        for child in sorted(parent.iterdir()):
+            if child.is_dir() and child.name.lower() == name_lower:
+                return child
+    except OSError:
+        pass
+    return None
+
+
 def locate_exefs_romfs(dump_root: Path) -> tuple[Path | None, Path | None]:
-    """Locate decrypted exefs/ and romfs/ directories (prioritizing highest numeric update)."""
+    """Locate decrypted exefs/ and romfs/ directories (case-insensitive, prioritizing highest numeric update)."""
     candidates_exefs: list[tuple[int, Path]] = []
     candidates_romfs: list[tuple[int, Path]] = []
 
-    if (dump_root / "exefs").is_dir():
-        candidates_exefs.append((0, dump_root / "exefs"))
-    if (dump_root / "romfs").is_dir():
-        candidates_romfs.append((0, dump_root / "romfs"))
+    if (ex := _find_dir_ci(dump_root, "exefs")) is not None:
+        candidates_exefs.append((0, ex))
+    if (rm := _find_dir_ci(dump_root, "romfs")) is not None:
+        candidates_romfs.append((0, rm))
 
     for base_name in ("base", "01004a4010fea000"):
-        sub = dump_root / base_name
-        if (sub / "exefs").is_dir():
-            candidates_exefs.append((1, sub / "exefs"))
-        if (sub / "romfs").is_dir():
-            candidates_romfs.append((1, sub / "romfs"))
+        sub = _find_dir_ci(dump_root, base_name)
+        if sub is None:
+            continue
+        if (ex := _find_dir_ci(sub, "exefs")) is not None:
+            candidates_exefs.append((1, ex))
+        if (rm := _find_dir_ci(sub, "romfs")) is not None:
+            candidates_romfs.append((1, rm))
 
-    updates = dump_root / "updates"
-    if updates.is_dir():
+    updates = _find_dir_ci(dump_root, "updates")
+    if updates is not None:
         for child in updates.iterdir():
             if not child.is_dir():
                 continue
             digits = "".join(ch for ch in child.name if ch.isdigit())
             ver = int(digits) if digits else 2
-            if (child / "exefs").is_dir():
-                candidates_exefs.append((10 + ver, child / "exefs"))
-            if (child / "romfs").is_dir():
-                candidates_romfs.append((10 + ver, child / "romfs"))
+            if (ex := _find_dir_ci(child, "exefs")) is not None:
+                candidates_exefs.append((10 + ver, ex))
+            if (rm := _find_dir_ci(child, "romfs")) is not None:
+                candidates_romfs.append((10 + ver, rm))
 
     exefs = max(candidates_exefs, key=lambda x: x[0])[1] if candidates_exefs else None
     romfs = max(candidates_romfs, key=lambda x: x[0])[1] if candidates_romfs else None

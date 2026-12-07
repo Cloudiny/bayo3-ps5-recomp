@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Rendered natively via the runtime's settings_panel() RGBA8 alpha-blended overlay seam:
- *   - Compact chamfered Umbran glass FPS HUD pill in top-left (toggleable).
+ *   - Compact chamfered Umbran glass FPS HUD pill (top-right default, 5 positions + OFF).
  *   - Centered Premium Bayonetta 3 PS5 Menu (toggle: L1+R1+Options or L3+R3):
  *       * Triple-Moon Umbran Seal emblem + subtle radial amethyst/magenta nebula glow
  *       * Beveled gothic double-frame border with moonlit gold filigree & corner jewels
@@ -32,13 +32,15 @@ namespace nx::plat {
 
 [[noreturn]] void exit_process(int code);
 void log_line(const char *line);
+void audio_pause(bool paused);
 
 /* Live PS5 menu settings consumed by platform_ps5.cpp & nvn_queue.cpp */
 std::atomic<int> g_ps5_audio_volume_pct{100};
 std::atomic<bool> g_ps5_swap_confirm{false}; /* false: Circle=A (Switch), true: Cross=A (PS5) */
-std::atomic<float> g_ps5_render_scale{1.0f};
+std::atomic<float> g_ps5_render_scale{1.33f}; /* Default 1440P standard */
 std::atomic<int> g_ps5_fps_cap{60};        /* 60 = unlocked native (default), 30 = locked 30 FPS */
-std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF (default: zero-flicker native + FSR 1.0), 1=2X */
+std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF (FrameGen 2X removed for Bayo3) */
+std::atomic<int> g_ps5_hud_pos{0};       /* 0=top_right (default), 1=top_center, 2=top_left, 3=bottom_left, 4=bottom_right */
 
 namespace {
 
@@ -507,17 +509,25 @@ int g_vol_idx = 0;
 
 struct ResOpt {
     const char *label;
+    const char *hud_label;
     const char *value;
     float scale;
 };
 constexpr ResOpt kResOpts[] = {
-    {"1440P", "2560x1440", 1.33f}, /* 4 bars */
-    {"1080P", "1920x1080", 1.00f}, /* 3 bars */
-    {"900P", "1600x900", 0.83f},   /* 2 bars */
-    {"720P", "1280x720", 0.67f},   /* 1 bar */
+    {"4K (EXP)", "4K", "3840x2160", 2.00f},   /* 3 bars (Experimental) */
+    {"1440P", "1440P", "2560x1440", 1.33f},   /* 2 bars (Standard Default) */
+    {"1080P", "1080P", "1920x1080", 1.00f},   /* 1 bar (Minimum) */
 };
-constexpr int kResCount = 4;
-int g_res_idx = 1; /* default 1080P (3 bars) */
+constexpr int kResCount = 3;
+int g_res_idx = 1;      /* default 1440P (standard) */
+int g_boot_res_idx = 1; /* resolution active at boot for RESTART badge */
+
+constexpr const char *kHudPosKeys[5] = {
+    "top_right", "top_center", "top_left", "bottom_left", "bottom_right",
+};
+constexpr const char *kHudPosLabels[6] = {
+    "TOP-RIGHT", "TOP-CENTER", "TOP-LEFT", "BOT-LEFT", "BOT-RIGHT", "OFF",
+};
 
 struct LangOpt {
     const char *label;
@@ -534,7 +544,7 @@ constexpr LangOpt kLangOpts[] = {
     {"ZH-CN", "zh-Hans"},
 };
 constexpr int kLangCount = 8;
-int g_lang_idx = 0; /* default ESPANOL ("es") */
+int g_lang_idx = 1; /* default EN-US ("en-US") */
 
 uint32_t g_prev_btns = 0;
 uint64_t g_ui_version = 1;
@@ -542,12 +552,11 @@ std::vector<uint8_t> g_rgba;
 uint32_t g_rgba_w = 0;
 uint32_t g_rgba_h = 0;
 
-int g_fps_mode_idx = 0; /* 0 = 60 FPS (default unlocked), 1 = 30 FPS (locked), 2 = 30 + FG 2X */
-constexpr const char *kFpsModeLabels[3] = {"60 FPS", "30 FPS", "30 + FG 2X"};
+int g_fps_mode_idx = 0; /* 0 = 60 FPS (default unlocked), 1 = 30 FPS (locked) */
+constexpr const char *kFpsModeLabels[2] = {"60 FPS", "30 FPS"};
 uint64_t g_fps_last_tsc = 0;
 uint64_t g_fps_frames = 0;
 std::atomic<uint64_t> g_fg_extra_frames{0};
-bool g_fg_active_recently = false;
 float g_fps_value = 0.0f;
 float g_ms_value = 0.0f;
 uint64_t g_tsc_freq_cached = 0;
@@ -556,16 +565,30 @@ void load_ps5_ini_once_locked() {
     if (g_ini_synced) return;
     g_ini_synced = true;
     int loaded_cap = 60;
-    int loaded_fg = 0;
     char path[300];
     std::snprintf(path, sizeof(path), "%s/bayo3.ini", port_ps5_data_root());
-    if (FILE *f = std::fopen(path, "rb")) {
+    FILE *f = std::fopen(path, "rb");
+    if (!f) {
+        f = std::fopen("/app0/bayo3.ini", "rb");
+    }
+    if (f) {
         char line[256];
         while (std::fgets(line, sizeof(line), f)) {
             char key[64] = {0}, val[128] = {0};
             if (std::sscanf(line, " %63[^= \t] = %127s", key, val) != 2) continue;
             if (std::strcmp(key, "fps_hud") == 0) {
                 g_hud_enabled = (std::atoi(val) != 0);
+            } else if (std::strcmp(key, "fps_hud_pos") == 0) {
+                if (std::strcmp(val, "off") == 0) {
+                    g_hud_enabled = false;
+                } else {
+                    for (int i = 0; i < 5; ++i) {
+                        if (std::strcmp(kHudPosKeys[i], val) == 0) {
+                            g_ps5_hud_pos.store(i, std::memory_order_release);
+                            break;
+                        }
+                    }
+                }
             } else if (std::strcmp(key, "audio_volume") == 0) {
                 int v = std::atoi(val);
                 for (int i = 0; i < 5; ++i) {
@@ -594,28 +617,22 @@ void load_ps5_ini_once_locked() {
                 g_ps5_swap_confirm.store(std::atoi(val) != 0, std::memory_order_release);
             } else if (std::strcmp(key, "fps_cap") == 0) {
                 loaded_cap = (std::atoi(val) == 30) ? 30 : 60;
-            } else if (std::strcmp(key, "frame_gen") == 0) {
-                loaded_fg = (std::atoi(val) != 0) ? 1 : 0;
             }
         }
         std::fclose(f);
     }
-    if (loaded_fg) {
-        g_fps_mode_idx = 2;
-        g_ps5_fps_cap.store(30, std::memory_order_release);
-        g_ps5_framegen_mode.store(1, std::memory_order_release);
-    } else if (loaded_cap == 30) {
-        g_fps_mode_idx = 1;
-        g_ps5_fps_cap.store(30, std::memory_order_release);
-        g_ps5_framegen_mode.store(0, std::memory_order_release);
-    } else {
-        g_fps_mode_idx = 0;
-        g_ps5_fps_cap.store(60, std::memory_order_release);
-        g_ps5_framegen_mode.store(0, std::memory_order_release);
-    }
-    /* Also check language.txt if present */
+    g_fps_mode_idx = (loaded_cap == 30) ? 1 : 0;
+    g_ps5_fps_cap.store(loaded_cap, std::memory_order_release);
+    g_ps5_framegen_mode.store(0, std::memory_order_release);
+    g_boot_res_idx = g_res_idx;
+
+    /* Also check language.txt (<data_root> -> /app0 fallback) */
     std::snprintf(path, sizeof(path), "%s/language.txt", port_ps5_data_root());
-    if (FILE *lf = std::fopen(path, "rb")) {
+    FILE *lf = std::fopen(path, "rb");
+    if (!lf) {
+        lf = std::fopen("/app0/language.txt", "rb");
+    }
+    if (lf) {
         char lbuf[64] = {0};
         if (std::fscanf(lf, " %63s", lbuf) == 1) {
             for (int i = 0; i < kLangCount; ++i) {
@@ -632,14 +649,16 @@ void load_ps5_ini_once_locked() {
 void save_ps5_ini_locked() {
     char path[300];
     std::snprintf(path, sizeof(path), "%s/bayo3.ini", port_ps5_data_root());
+    const int hud_pos = std::clamp(g_ps5_hud_pos.load(std::memory_order_relaxed), 0, 4);
     if (FILE *f = std::fopen(path, "wb")) {
         std::fprintf(f, "# Bayonetta 3 PS5 (PPSA99204) settings\n");
         std::fprintf(f, "fps_hud = %d\n", g_hud_enabled ? 1 : 0);
+        std::fprintf(f, "fps_hud_pos = %s\n", kHudPosKeys[hud_pos]);
         std::fprintf(f, "audio_volume = %d\n", kVolSteps[g_vol_idx]);
         std::fprintf(f, "render_res = %s\n", kResOpts[g_res_idx].value);
         std::fprintf(f, "language = %s\n", kLangOpts[g_lang_idx].code);
         std::fprintf(f, "fps_cap = %d\n", (g_fps_mode_idx == 0) ? 60 : 30);
-        std::fprintf(f, "frame_gen = %d\n", (g_fps_mode_idx == 2) ? 1 : 0);
+        std::fprintf(f, "frame_gen = 0\n");
         std::fprintf(f, "swap_confirm = %d\n", g_ps5_swap_confirm.load() ? 1 : 0);
         std::fclose(f);
     }
@@ -652,7 +671,7 @@ void save_ps5_ini_locked() {
 }
 
 void render_hud_locked() {
-    constexpr uint32_t W = 368;
+    constexpr uint32_t W = 440;
     constexpr uint32_t H = 44;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
@@ -696,18 +715,21 @@ void render_hud_locked() {
     /* Mini glowing Umbran Moon & gold diamond emblem on left */
     draw_diamond(g_rgba, W, H, 20.0f, cy, 5.5f, kGoldBright, kMagentaGlow);
 
-    draw_text(g_rgba, W, H, 34, 15, 2, g_fg_active_recently ? "BAYO3 FG" : "BAYO3", kGoldBright, 2);
-    const int div_x = g_fg_active_recently ? 142 : 108;
-    fill_rect_blend(g_rgba, W, H, div_x, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
+    draw_text(g_rgba, W, H, 34, 15, 2, "BAYO3", kGoldBright, 2);
+    fill_rect_blend(g_rgba, W, H, 104, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
+
+    const char *res_tag = kResOpts[std::clamp(g_boot_res_idx, 0, kResCount - 1)].hud_label;
+    draw_text(g_rgba, W, H, 114, 15, 2, res_tag, kLavender, 2);
+    fill_rect_blend(g_rgba, W, H, 184, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
 
     char ftxt[24];
     std::snprintf(ftxt, sizeof(ftxt), "%4.1f FPS", g_fps_value);
     Rgba fcol = (g_fps_value > 0.1f && g_fps_value < 25.0f) ? kCrimson : kStarlight;
-    draw_text(g_rgba, W, H, div_x + 12, 15, 2, ftxt, fcol, 2);
+    draw_text(g_rgba, W, H, 196, 15, 2, ftxt, fcol, 2);
 
     char mtxt[24];
     std::snprintf(mtxt, sizeof(mtxt), "%4.1f MS", g_ms_value);
-    draw_text(g_rgba, W, H, div_x + 124, 15, 2, mtxt, kLavender, 1);
+    draw_text(g_rgba, W, H, 314, 15, 2, mtxt, kLavender, 1);
 
     ++g_ui_version;
 }
@@ -859,18 +881,18 @@ void render_menu_locked() {
         /* Right-side bespoke visual controls */
         const float ctrl_x = 396.0f;
         if (i == 0) {
-            /* FPS HUD Toggle Switch Pill */
-            const bool on = g_hud_enabled;
-            draw_round_pill(g_rgba, W, H, ctrl_x + 92.0f, static_cast<float>(ry + 9), 116.0f, 22.0f, 11.0f,
+            /* FPS HUD 5-Position + OFF Cycle Pill */
+            const int cur_slot = g_hud_enabled ? std::clamp(g_ps5_hud_pos.load(std::memory_order_relaxed), 0, 4) : 5;
+            const bool on = (cur_slot < 5);
+            char htxt[32];
+            std::snprintf(htxt, sizeof(htxt), "< %s >", kHudPosLabels[cur_slot]);
+            draw_round_pill(g_rgba, W, H, ctrl_x + 24.0f, static_cast<float>(ry + 8), 184.0f, 24.0f, 11.0f,
                             on ? Rgba{0x5a, 0x22, 0x99, 0xee} : Rgba{0x1a, 0x12, 0x29, 0xdd},
                             on ? Rgba{0xa3, 0x35, 0xd8, 0xee} : Rgba{0x24, 0x19, 0x36, 0xdd},
-                            on ? kGoldBright : kVioletDeep, 1.0f);
-            draw_diamond(g_rgba, W, H, on ? (ctrl_x + 194.0f) : (ctrl_x + 106.0f),
-                         static_cast<float>(ry + 20), 5.0f, on ? kGoldBright : kLavender,
-                         on ? kMagentaGlow : Rgba{0, 0, 0, 0});
-            const char *txt = on ? "ON" : "OFF";
-            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + (on ? 124.0f : 146.0f)), ry + 13, 2, txt,
-                      on ? kStarlight : kLavender, 2, false);
+                            sel ? kGoldBright : (on ? kGoldAntique : kVioletDeep), 1.0f);
+            int hw_t = measure_text(htxt, 2, 1);
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 24.0f + (184.0f - hw_t) * 0.5f), ry + 13, 2, htxt,
+                      on ? kStarlight : kLavender, 1, false);
         } else if (i == 1) {
             /* Audio Volume Gradient Bar + Percentage */
             const int vol = kVolSteps[g_vol_idx];
@@ -891,31 +913,38 @@ void render_menu_locked() {
             draw_text(g_rgba, W, H, static_cast<int>(bar_x + bar_w + 14.0f), ry + 13, 2, vtxt,
                       sel ? kGoldBright : kLavender, 2, false);
         } else if (i == 2) {
-            /* Resolution 4-Step Meter (1440P / 1080P / 900P / 720P) */
+            /* Resolution 3-Step Meter (4K (EXP) / 1440P / 1080P) + Non-Clipping RESTART Pill */
             const int active_segs = kResCount - g_res_idx;
             const float bar_x = ctrl_x;
-            for (int s = 0; s < 4; ++s) {
+            for (int s = 0; s < 3; ++s) {
                 bool lit = (s < active_segs);
-                draw_round_pill(g_rgba, W, H, bar_x + s * 32.0f, static_cast<float>(ry + 14), 26.0f, 12.0f, 5.0f,
+                draw_round_pill(g_rgba, W, H, bar_x + s * 24.0f, static_cast<float>(ry + 14), 20.0f, 12.0f, 5.0f,
                                 lit ? kVioletCore : Rgba{0x16, 0x0b, 0x28, 0xd0},
                                 lit ? kMagentaGlow : Rgba{0x1a, 0x0d, 0x2e, 0xd0},
                                 lit ? kGoldBright : kVioletDeep, 0.9f);
             }
             const char *rtxt = kResOpts[g_res_idx].label;
-            draw_text(g_rgba, W, H, static_cast<int>(bar_x + 138.0f), ry + 13, 2, rtxt,
-                      sel ? kGoldBright : kLavender, 2, false);
+            draw_text(g_rgba, W, H, static_cast<int>(bar_x + 76.0f), ry + 13, 2, rtxt,
+                      sel ? kGoldBright : kLavender, 1, false);
+            if (g_res_idx != g_boot_res_idx) {
+                const float rpx = 568.0f;
+                const float rpw = 56.0f;
+                draw_round_pill(g_rgba, W, H, rpx, static_cast<float>(ry + 11), rpw, 18.0f, 8.0f,
+                                {0x5b, 0x16, 0x35, 0xe8}, {0x8a, 0x22, 0x4f, 0xe8}, kGoldBright, 1.0f);
+                const char *rst = "RESTART";
+                int rsw = measure_text(rst, 1, 1);
+                draw_text(g_rgba, W, H, static_cast<int>(rpx + (rpw - rsw) * 0.5f), ry + 17, 1, rst, kGoldBright, 1, false);
+            }
         } else if (i == 3) {
-            /* FPS Mode Pill (< 60 FPS > / < 30 FPS > / < 30 + FG 2X >) */
-            const bool fg_on = (g_fps_mode_idx == 2);
+            /* FPS Mode Pill (< 60 FPS > / < 30 FPS >) */
             char mtxt[32];
             std::snprintf(mtxt, sizeof(mtxt), "< %s >", kFpsModeLabels[g_fps_mode_idx]);
             draw_round_pill(g_rgba, W, H, ctrl_x + 24.0f, static_cast<float>(ry + 8), 184.0f, 24.0f, 11.0f,
-                            fg_on ? Rgba{0x5a, 0x22, 0x99, 0xee} : Rgba{0x24, 0x10, 0x42, 0xd8},
-                            fg_on ? Rgba{0xc7, 0x35, 0xe8, 0xee} : Rgba{0x38, 0x18, 0x62, 0xd8},
-                            sel ? kGoldBright : (fg_on ? kGoldBright : kVioletCore), 1.0f);
+                            Rgba{0x24, 0x10, 0x42, 0xd8}, Rgba{0x38, 0x18, 0x62, 0xd8},
+                            sel ? kGoldBright : kVioletCore, 1.0f);
             int mw_t = measure_text(mtxt, 2, 1);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 24.0f + (184.0f - mw_t) * 0.5f), ry + 13, 2, mtxt,
-                      sel || fg_on ? kStarlight : kLavender, 1, false);
+                      sel ? kStarlight : kLavender, 1, false);
         } else if (i == 4) {
             /* Language Selector Pill (writes bayo3.ini + language.txt) */
             char ltxt[32];
@@ -986,6 +1015,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                             ((pressed & (kBtnL3 | kBtnR3)) != 0);
     if (combo_opt || combo_l3r3) {
         g_menu_open = !g_menu_open;
+        audio_pause(g_menu_open);
         if (g_menu_open) {
             render_menu_locked();
         } else if (g_hud_enabled) {
@@ -1008,10 +1038,18 @@ bool ps5_hud_process_pad(uint32_t buttons) {
     } else if (pressed & (kBtnLeft | kBtnRight | kBtnCross | kBtnCircle)) {
         const int dir = (pressed & kBtnLeft) ? -1 : 1;
         switch (g_selected_row) {
-            case 0:
-                g_hud_enabled = !g_hud_enabled;
+            case 0: {
+                const int cur_slot = g_hud_enabled ? std::clamp(g_ps5_hud_pos.load(std::memory_order_relaxed), 0, 4) : 5;
+                const int next_slot = (cur_slot + (dir > 0 ? 1 : 5)) % 6;
+                if (next_slot == 5) {
+                    g_hud_enabled = false;
+                } else {
+                    g_hud_enabled = true;
+                    g_ps5_hud_pos.store(next_slot, std::memory_order_release);
+                }
                 dirty = true;
                 break;
+            }
             case 1:
                 g_vol_idx = (g_vol_idx + (dir > 0 ? 1 : 4)) % 5;
                 g_ps5_audio_volume_pct.store(kVolSteps[g_vol_idx], std::memory_order_release);
@@ -1023,9 +1061,9 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                 dirty = true;
                 break;
             case 3:
-                g_fps_mode_idx = (g_fps_mode_idx + (dir > 0 ? 1 : 2)) % 3;
+                g_fps_mode_idx = (g_fps_mode_idx + 1) % 2;
                 g_ps5_fps_cap.store((g_fps_mode_idx == 0) ? 60 : 30, std::memory_order_release);
-                g_ps5_framegen_mode.store((g_fps_mode_idx == 2) ? 1 : 0, std::memory_order_release);
+                g_ps5_framegen_mode.store(0, std::memory_order_release);
                 dirty = true;
                 break;
             case 4:
@@ -1041,6 +1079,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                 if (pressed & (kBtnCross | kBtnCircle)) {
                     save_ps5_ini_locked();
                     g_menu_open = false;
+                    audio_pause(false);
                     if (g_hud_enabled) render_hud_locked();
                     return true;
                 }
@@ -1083,9 +1122,8 @@ const uint8_t *settings_panel(uint32_t /*target_h*/, uint32_t &w, uint32_t &h, u
         g_fps_last_tsc = now_tsc;
     } else if (now_tsc - g_fps_last_tsc >= g_tsc_freq_cached / 2u) {
         double secs = static_cast<double>(now_tsc - g_fps_last_tsc) / static_cast<double>(g_tsc_freq_cached);
-        uint64_t extra = g_fg_extra_frames.exchange(0, std::memory_order_relaxed);
-        g_fg_active_recently = (extra > 0);
-        double total_frames = static_cast<double>(g_fps_frames + extra);
+        (void)g_fg_extra_frames.exchange(0, std::memory_order_relaxed);
+        double total_frames = static_cast<double>(g_fps_frames);
         g_fps_value = static_cast<float>(total_frames / secs);
         g_ms_value = g_fps_value > 0.01f ? (1000.0f / g_fps_value) : 0.0f;
         g_fps_last_tsc = now_tsc;
@@ -1119,3 +1157,7 @@ bool settings_panel_open() {
 }
 
 }  // namespace nx::plat
+
+extern "C" int bayo3_ps5_hud_position(void) {
+    return nx::plat::g_ps5_hud_pos.load(std::memory_order_acquire);
+}

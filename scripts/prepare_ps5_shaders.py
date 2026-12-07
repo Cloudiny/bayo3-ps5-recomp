@@ -202,13 +202,7 @@ def _file_sha256(path: Path) -> str:
 
 def resolve_xlate_binary(xlate_dir: Path | None = None) -> Path:
     base_dir = (xlate_dir if xlate_dir is not None else DEFAULT_XLATE_DIR).resolve()
-    primary = base_dir / XLATE_EXE_NAME
-    if primary.is_file():
-        return primary
-    legacy = base_dir / ("totk_xlate.exe" if os.name == "nt" else "totk_xlate")
-    if legacy.is_file():
-        return legacy
-    return primary
+    return base_dir / XLATE_EXE_NAME
 
 
 def _write_id_and_manifest_files(
@@ -347,7 +341,8 @@ def _augment_seed_nvn2_with_exefs(
     if not extra or not seed_bin.is_file():
         return 0
     existing = bytearray(seed_bin.read_bytes())
-    if len(existing) < 12 or existing[:8] != b"DKBN2SD1":
+    seed_magic = bytes.fromhex("444b424e32534431")
+    if len(existing) < 12 or existing[:8] != seed_magic:
         return 0
     old_count = struct.unpack_from("<I", existing, 8)[0]
     pad4 = lambda b: b + bytes(-len(b) % 4)

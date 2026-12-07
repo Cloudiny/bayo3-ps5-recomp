@@ -44,19 +44,27 @@ static_assert(offsetof(Ps5AVPacketHead, data) == 0x18, "AVPacket.data @ 0x18");
 static_assert(offsetof(Ps5AVPacketHead, size) == 0x20, "AVPacket.size @ 0x20");
 
 struct Ps5AVFrameHead {
-    uint8_t *data[8];
-    int linesize[8];
-    uint8_t **extended_data;
-    int width;
-    int height;
-    int nb_samples;
-    int format;
+    uint8_t *data[8];        /* 0x00 */
+    int linesize[8];         /* 0x40 */
+    uint8_t **extended_data; /* 0x60 */
+    int width;               /* 0x68 */
+    int height;              /* 0x6C */
+    int nb_samples;          /* 0x70 */
+    int format;              /* 0x74 */
+    int pict_type;           /* 0x78 */
+    int sar_num;             /* 0x7C */
+    int sar_den;             /* 0x80 */
+    int _pad0;               /* 0x84 */
+    int64_t pts;             /* 0x88 */
+    int64_t pkt_dts;         /* 0x90 */
 };
 static_assert(offsetof(Ps5AVFrameHead, data) == 0x00, "AVFrame.data @ 0x00");
 static_assert(offsetof(Ps5AVFrameHead, linesize) == 0x40, "AVFrame.linesize @ 0x40");
 static_assert(offsetof(Ps5AVFrameHead, width) == 0x68, "AVFrame.width @ 0x68");
 static_assert(offsetof(Ps5AVFrameHead, height) == 0x6C, "AVFrame.height @ 0x6C");
 static_assert(offsetof(Ps5AVFrameHead, format) == 0x74, "AVFrame.format @ 0x74");
+static_assert(offsetof(Ps5AVFrameHead, pts) == 0x88, "AVFrame.pts @ 0x88");
+static_assert(offsetof(Ps5AVFrameHead, pkt_dts) == 0x90, "AVFrame.pkt_dts @ 0x90");
 
 extern const AVCodec ff_vp9_decoder;
 extern const AVCodec ff_vp8_decoder;
@@ -554,7 +562,22 @@ void yuv420p_to_nv12(const Ps5AVFrameHead *f, uint32_t out_w, uint32_t out_h, st
             const uint8_t *ur = u_src + static_cast<size_t>(y) * u_ls;
             const uint8_t *vr = v_src + static_cast<size_t>(y) * v_ls;
             uint8_t *dst = uv_dst + static_cast<size_t>(y) * dw;
-            for (uint32_t x = 0; x < cw; ++x) {
+            uint32_t x = 0;
+            for (; x + 8u <= cw; x += 8u) {
+                const uint64_t lo =
+                    static_cast<uint64_t>(ur[x + 0u]) | (static_cast<uint64_t>(vr[x + 0u]) << 8) |
+                    (static_cast<uint64_t>(ur[x + 1u]) << 16) | (static_cast<uint64_t>(vr[x + 1u]) << 24) |
+                    (static_cast<uint64_t>(ur[x + 2u]) << 32) | (static_cast<uint64_t>(vr[x + 2u]) << 40) |
+                    (static_cast<uint64_t>(ur[x + 3u]) << 48) | (static_cast<uint64_t>(vr[x + 3u]) << 56);
+                const uint64_t hi =
+                    static_cast<uint64_t>(ur[x + 4u]) | (static_cast<uint64_t>(vr[x + 4u]) << 8) |
+                    (static_cast<uint64_t>(ur[x + 5u]) << 16) | (static_cast<uint64_t>(vr[x + 5u]) << 24) |
+                    (static_cast<uint64_t>(ur[x + 6u]) << 32) | (static_cast<uint64_t>(vr[x + 6u]) << 40) |
+                    (static_cast<uint64_t>(ur[x + 7u]) << 48) | (static_cast<uint64_t>(vr[x + 7u]) << 56);
+                std::memcpy(dst + x * 2u, &lo, 8);
+                std::memcpy(dst + x * 2u + 8u, &hi, 8);
+            }
+            for (; x < cw; ++x) {
                 dst[x * 2u + 0u] = ur[x];
                 dst[x * 2u + 1u] = vr[x];
             }
@@ -606,6 +629,7 @@ class Ps5WebmStream final : public Stream {
     }
 
     bool next(std::vector<uint8_t> &nv12, int64_t &pts_us) override {
+        constexpr int64_t kAvNoptsValue = INT64_MIN;
         if (stopped_.load(std::memory_order_acquire) || !avctx_ || !pkt_ || !frame_) {
             return false;
         }
@@ -615,9 +639,10 @@ class Ps5WebmStream final : public Stream {
                 auto *fh = reinterpret_cast<const Ps5AVFrameHead *>(frame_);
                 if (fh->width > 0 && fh->height > 0 && fh->data[0] && fh->data[1] && fh->data[2]) {
                     yuv420p_to_nv12(fh, out_w_, out_h_, nv12);
-                    if (!pts_queue_.empty()) {
-                        pts_us = pts_queue_.front();
-                        pts_queue_.erase(pts_queue_.begin());
+                    if (fh->pts != kAvNoptsValue) {
+                        pts_us = fh->pts;
+                    } else if (fh->pkt_dts != kAvNoptsValue) {
+                        pts_us = fh->pkt_dts;
                     } else {
                         pts_us = last_pts_us_;
                     }
@@ -656,13 +681,9 @@ class Ps5WebmStream final : public Stream {
             std::memcpy(ph->data, raw.data(), raw.size());
             ph->pts = pkt_pts;
             ph->dts = pkt_pts;
-            pts_queue_.push_back(pkt_pts);
 
-            int src = avcodec_send_packet(avctx_, pkt_);
+            (void)avcodec_send_packet(avctx_, pkt_);
             av_packet_unref(pkt_);
-            if (src < 0 && !is_eagain(src)) {
-                if (!pts_queue_.empty()) pts_queue_.pop_back();
-            }
         }
         return false;
     }
@@ -671,7 +692,6 @@ class Ps5WebmStream final : public Stream {
         if (!demux_.rewind()) return false;
         if (avctx_) avcodec_flush_buffers(avctx_);
         flushed_ = false;
-        pts_queue_.clear();
         last_pts_us_ = 0;
         return true;
     }
@@ -692,7 +712,6 @@ class Ps5WebmStream final : public Stream {
     uint32_t out_h_ = 0;
     bool flushed_ = false;
     std::atomic<bool> stopped_{false};
-    std::vector<int64_t> pts_queue_;
     int64_t last_pts_us_ = 0;
 };
 

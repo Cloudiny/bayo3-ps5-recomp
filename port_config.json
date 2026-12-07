@@ -1,9 +1,11 @@
 {
   "slug": "bayo3",
   "title": "Bayonetta 3",
+  "display_title": "Bayonetta 3 (PS5)",
+  "version": "0.1.0",
   "app_name": "PS5Bayo3Builder",
   "title_id": "PPSA99204",
-  "upstream_repo": "bayo3-recomp",
+  "upstream_repo": "upstream",
   "data_slug": "bayo3-ps5",
   "ini_name": "bayo3.ini",
   "runtime_lib": "libbayo3rt_ps5.a",
@@ -12,5 +14,12 @@
   "c_prefix": "bayo3",
   "scenario": "cpp20_static_lifter",
   "code_base": "0x40000000",
-  "flexible_memory_bytes": 1073741824
+  "flexible_memory_bytes": 1073741824,
+  "github_repo": "Cloudiny/bayo3-ps5-recomp",
+  "github_url": "https://github.com/Cloudiny/bayo3-ps5-recomp",
+  "gamebanana_game_id": 16474,
+  "default_res": "2560x1440",
+  "default_fps_cap": 60,
+  "default_hud_pos": "top_right",
+  "supports_framegen": false
 }
