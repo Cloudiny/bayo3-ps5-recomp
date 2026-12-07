@@ -219,6 +219,8 @@ uint32_t ps5_wsi_get_refresh_hz();
 extern std::atomic<int> g_ps5_audio_volume_pct;
 extern std::atomic<bool> g_ps5_swap_confirm;
 extern std::atomic<float> g_ps5_render_scale;
+extern std::atomic<int> g_ps5_fps_cap;
+extern std::atomic<int> g_ps5_framegen_mode;
 bool ps5_hud_process_pad(uint32_t buttons);
 
 namespace {
@@ -526,10 +528,17 @@ uint64_t monotonic_ns();
 
 void sleep_ns(int64_t ns) {
     if (ns <= 0) return;
-    /* PS5 sceKernelUsleep has ~1-4 ms kernel timer slack; spin with PAUSE for sub-250 us guest sync waits */
-    if (ns <= 250000) {
-        const uint64_t target = monotonic_ns() + static_cast<uint64_t>(ns);
-        while (monotonic_ns() < target) {
+    /* PS5 sceKernelUsleep has ~1-4 ms kernel timer slack; spin with PAUSE for sub-50 us guest sync waits */
+    if (ns <= 50000) {
+        uint64_t freq = g_tsc_freq.load(std::memory_order_relaxed);
+        if (freq == 0) {
+            freq = sceKernelGetTscFrequency();
+            if (freq == 0) freq = 1000000000ULL;
+            g_tsc_freq.store(freq, std::memory_order_relaxed);
+        }
+        const uint64_t ticks = (static_cast<__uint128_t>(static_cast<uint64_t>(ns)) * freq) / 1000000000ULL;
+        const uint64_t target = sceKernelReadTsc() + ticks;
+        while (sceKernelReadTsc() < target) {
             __builtin_ia32_pause();
         }
         return;
@@ -987,21 +996,38 @@ int main(int /*argc*/, char ** /*argv*/) {
     port_ps5_init_platform();
     (void)sceSystemServiceHideSplashScreen();
 
-    /* Golden Rule §16.4: disable multi-threaded background RADV pipeline prewarm workers on PS5 */
+    /* Keep boot prewarm off (no stale .keys flood), and compile brand-new cold graphics
+     * pipelines asynchronously on 1 dedicated 4 MiB-stack serialized RADV worker + EDS1/EDS3
+     * dynamic cull/front/blend so new bosses/VFX never stall the replay thread to 1 FPS. */
     setenv("NX_PIPE_PREWARM", "0", 0);
-    setenv("NX_PIPE_THREADS", "0", 0);
-    /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes without saturating PS5's 7 app cores */
+    setenv("NX_PIPE_THREADS", "1", 0);
+    setenv("NX_ASYNC_PIPELINES", "1", 0);
+    setenv("NX_EXTENDED_DYNAMIC_STATE", "1", 0);
+    /* Enable Linux/Android/Windows high-throughput defaults + PS5 hot-path cuts */
+    setenv("NX_EARLY_COMPLETE", "1", 0);
+    setenv("NX_RECORD_COMPACT", "1", 0);
+    setenv("NX_RECORD_BATCH", "1", 0);
+    setenv("NX_PRESENT_QUEUE", "4", 0);
+    setenv("NX_MICRO", "1", 0);
+    setenv("NX_CRASH_NVN", "0", 0);
+    setenv("NX_REPLAY_CUTS", "all", 0);
+    setenv("NX_SPLIT_EXACT", "1", 0);
+    setenv("NX_CLEARS_TRANSFER", "1", 0);
+    setenv("NX_DYNAMIC_UBO", "1", 0);
+    /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes across PS5's 7 app cores */
     setenv("NX_COPY_BEHIND", "2", 0);
-    setenv("NX_COPY_THREADS", "2", 0);
-    setenv("NX_DEFER_WRITEBACK", "1", 0);
-    setenv("NX_DESCRIPTOR_TEMPLATE", "1", 0);
+    setenv("NX_COPY_THREADS", "6", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);
-    /* Stable 30 FPS pacing by default (eliminates 16->50->33ms stutter); selectable 30/60 in Umbran Menu */
-    std::string saved_cap = nx::plat::setting("fps_cap");
-    if (saved_cap.empty() || saved_cap == "30") {
-        setenv("NX_FPS_CAP", "30", 0);
+    /* Live 60/30 FPS cap & FrameGen state from bayo3.ini (60 FPS unlocked by default; switchable live in Menu) */
+    {
+        std::string saved_cap = nx::plat::setting("fps_cap");
+        std::string saved_fg = nx::plat::setting("frame_gen");
+        const bool fg_on = (saved_fg == "1");
+        const int cap = (fg_on || saved_cap == "30") ? 30 : 60;
+        nx::plat::g_ps5_fps_cap.store(cap, std::memory_order_release);
+        nx::plat::g_ps5_framegen_mode.store(fg_on ? 1 : 0, std::memory_order_release);
     }
     /* Native 1080p + AMD FSR 1.0 (EASU + RCAS) + 16x AF (use game's native LOD to save guest CPU in combat) */
     std::string saved_res = nx::plat::setting("render_res");
@@ -1010,15 +1036,25 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_FSR_SHARP", "0.2", 0);
     setenv("NX_ANISO", "16", 0);
 
-    /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
+    /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set;
+     * opt-in deep phase profiling only when prof.flag or BAYO3_PROF=1 is set (avoids TSC prof overhead). */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
+    std::string prof_path = std::string(port_ps5_data_root()) + "/prof.flag";
     struct stat vst{};
     const char *env_v = std::getenv("BAYO3_VERBOSE");
+    const char *env_p = std::getenv("BAYO3_PROF");
     const bool verbose = (env_v && env_v[0] == '1') || (stat(flag_path.c_str(), &vst) == 0);
+    const bool prof_on = (env_p && env_p[0] == '1') || (stat(prof_path.c_str(), &vst) == 0);
     if (verbose) {
         setenv("NX_LOG_STDERR", "1", 0);
         std::string nx_log_path = std::string(port_ps5_data_root()) + "/logs/nx_run.log";
         setenv("NX_LOG", nx_log_path.c_str(), 0);
+    }
+    if (prof_on) {
+        setenv("NX_REPLAY_PROF", "1", 0);
+        setenv("NX_PRESENT_TIMING", "1", 0);
+        setenv("NX_INDIRECT_PROF", "1", 0);
+        setenv("NX_SCENE_PROBE", "60", 0);
     }
 
     /* Clear any stale exit.flag left behind by a previously crashed/exited run */

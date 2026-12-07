@@ -33,10 +33,11 @@ namespace nx::plat {
 [[noreturn]] void exit_process(int code);
 void log_line(const char *line);
 
-/* Live PS5 menu settings consumed by platform_ps5.cpp */
+/* Live PS5 menu settings consumed by platform_ps5.cpp & nvn_queue.cpp */
 std::atomic<int> g_ps5_audio_volume_pct{100};
 std::atomic<bool> g_ps5_swap_confirm{false}; /* false: Circle=A (Switch), true: Cross=A (PS5) */
 std::atomic<float> g_ps5_render_scale{1.0f};
+std::atomic<int> g_ps5_fps_cap{60};        /* 60 = unlocked native (default), 30 = locked 30 FPS */
 std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF (default: zero-flicker native + FSR 1.0), 1=2X */
 
 namespace {
@@ -541,8 +542,8 @@ std::vector<uint8_t> g_rgba;
 uint32_t g_rgba_w = 0;
 uint32_t g_rgba_h = 0;
 
-int g_fps_mode_idx = 0; /* 0 = 30 FPS (stable), 1 = 60 FPS (unlocked), 2 = 30 + FG 2X */
-constexpr const char *kFpsModeLabels[3] = {"30 FPS", "60 FPS", "30 + FG 2X"};
+int g_fps_mode_idx = 0; /* 0 = 60 FPS (default unlocked), 1 = 30 FPS (locked), 2 = 30 + FG 2X */
+constexpr const char *kFpsModeLabels[3] = {"60 FPS", "30 FPS", "30 + FG 2X"};
 uint64_t g_fps_last_tsc = 0;
 uint64_t g_fps_frames = 0;
 std::atomic<uint64_t> g_fg_extra_frames{0};
@@ -554,6 +555,8 @@ uint64_t g_tsc_freq_cached = 0;
 void load_ps5_ini_once_locked() {
     if (g_ini_synced) return;
     g_ini_synced = true;
+    int loaded_cap = 60;
+    int loaded_fg = 0;
     char path[300];
     std::snprintf(path, sizeof(path), "%s/bayo3.ini", port_ps5_data_root());
     if (FILE *f = std::fopen(path, "rb")) {
@@ -590,15 +593,25 @@ void load_ps5_ini_once_locked() {
             } else if (std::strcmp(key, "swap_confirm") == 0) {
                 g_ps5_swap_confirm.store(std::atoi(val) != 0, std::memory_order_release);
             } else if (std::strcmp(key, "fps_cap") == 0) {
-                if (std::atoi(val) == 60) g_fps_mode_idx = 1;
-                else if (g_fps_mode_idx == 1) g_fps_mode_idx = 0;
+                loaded_cap = (std::atoi(val) == 30) ? 30 : 60;
             } else if (std::strcmp(key, "frame_gen") == 0) {
-                int fg = std::atoi(val) != 0 ? 1 : 0;
-                g_ps5_framegen_mode.store(fg, std::memory_order_release);
-                if (fg) g_fps_mode_idx = 2;
+                loaded_fg = (std::atoi(val) != 0) ? 1 : 0;
             }
         }
         std::fclose(f);
+    }
+    if (loaded_fg) {
+        g_fps_mode_idx = 2;
+        g_ps5_fps_cap.store(30, std::memory_order_release);
+        g_ps5_framegen_mode.store(1, std::memory_order_release);
+    } else if (loaded_cap == 30) {
+        g_fps_mode_idx = 1;
+        g_ps5_fps_cap.store(30, std::memory_order_release);
+        g_ps5_framegen_mode.store(0, std::memory_order_release);
+    } else {
+        g_fps_mode_idx = 0;
+        g_ps5_fps_cap.store(60, std::memory_order_release);
+        g_ps5_framegen_mode.store(0, std::memory_order_release);
     }
     /* Also check language.txt if present */
     std::snprintf(path, sizeof(path), "%s/language.txt", port_ps5_data_root());
@@ -625,7 +638,7 @@ void save_ps5_ini_locked() {
         std::fprintf(f, "audio_volume = %d\n", kVolSteps[g_vol_idx]);
         std::fprintf(f, "render_res = %s\n", kResOpts[g_res_idx].value);
         std::fprintf(f, "language = %s\n", kLangOpts[g_lang_idx].code);
-        std::fprintf(f, "fps_cap = %d\n", (g_fps_mode_idx == 1) ? 60 : 30);
+        std::fprintf(f, "fps_cap = %d\n", (g_fps_mode_idx == 0) ? 60 : 30);
         std::fprintf(f, "frame_gen = %d\n", (g_fps_mode_idx == 2) ? 1 : 0);
         std::fprintf(f, "swap_confirm = %d\n", g_ps5_swap_confirm.load() ? 1 : 0);
         std::fclose(f);
@@ -892,15 +905,16 @@ void render_menu_locked() {
             draw_text(g_rgba, W, H, static_cast<int>(bar_x + 138.0f), ry + 13, 2, rtxt,
                       sel ? kGoldBright : kLavender, 2, false);
         } else if (i == 3) {
-            /* FPS Mode Pill (30 FPS stable / 60 FPS unlocked / 30 + FG 2X) */
+            /* FPS Mode Pill (< 60 FPS > / < 30 FPS > / < 30 + FG 2X >) */
             const bool fg_on = (g_fps_mode_idx == 2);
-            const char *mtxt = kFpsModeLabels[g_fps_mode_idx];
-            draw_round_pill(g_rgba, W, H, ctrl_x + 48.0f, static_cast<float>(ry + 8), 160.0f, 24.0f, 11.0f,
+            char mtxt[32];
+            std::snprintf(mtxt, sizeof(mtxt), "< %s >", kFpsModeLabels[g_fps_mode_idx]);
+            draw_round_pill(g_rgba, W, H, ctrl_x + 24.0f, static_cast<float>(ry + 8), 184.0f, 24.0f, 11.0f,
                             fg_on ? Rgba{0x5a, 0x22, 0x99, 0xee} : Rgba{0x24, 0x10, 0x42, 0xd8},
                             fg_on ? Rgba{0xc7, 0x35, 0xe8, 0xee} : Rgba{0x38, 0x18, 0x62, 0xd8},
                             sel ? kGoldBright : (fg_on ? kGoldBright : kVioletCore), 1.0f);
             int mw_t = measure_text(mtxt, 2, 1);
-            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - mw_t) * 0.5f), ry + 13, 2, mtxt,
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 24.0f + (184.0f - mw_t) * 0.5f), ry + 13, 2, mtxt,
                       sel || fg_on ? kStarlight : kLavender, 1, false);
         } else if (i == 4) {
             /* Language Selector Pill (writes bayo3.ini + language.txt) */
@@ -1010,6 +1024,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                 break;
             case 3:
                 g_fps_mode_idx = (g_fps_mode_idx + (dir > 0 ? 1 : 2)) % 3;
+                g_ps5_fps_cap.store((g_fps_mode_idx == 0) ? 60 : 30, std::memory_order_release);
                 g_ps5_framegen_mode.store((g_fps_mode_idx == 2) ? 1 : 0, std::memory_order_release);
                 dirty = true;
                 break;

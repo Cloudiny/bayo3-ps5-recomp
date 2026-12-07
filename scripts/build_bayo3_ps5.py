@@ -337,6 +337,13 @@ def generate_ninja_build(
         exceptions_rtti=True,
         extra_defs=("-DBAYO3_PS5_FULL_MAIN=1", "-DNX_MOVIE_VTABLE=1"),
     )
+    rt_hot_flags = build_cxx_flags(
+        sdk_root,
+        stage_inc,
+        opt="-O3",
+        exceptions_rtti=True,
+        extra_defs=("-DBAYO3_PS5_FULL_MAIN=1", "-DNX_MOVIE_VTABLE=1"),
+    )
     gen_flags = build_cxx_flags(sdk_root, stage_inc, opt="-O2", exceptions_rtti=False)
     gen_eh_flags = [
         f for f in gen_flags
@@ -370,6 +377,10 @@ def generate_ninja_build(
         "rule cxx_rt",
         f"  command = {_shell_quote_flags(rt_flags)} -c $in -o $out",
         "  description = CXX(RT) $out",
+        "",
+        "rule cxx_rt_hot",
+        f"  command = {_shell_quote_flags(rt_hot_flags)} -c $in -o $out",
+        "  description = CXX(RT-HOT) $out",
         "",
         "rule cxx_gen",
         f"  command = {_shell_quote_flags(gen_flags)} -c $in -o $out",
@@ -511,31 +522,974 @@ __asm__(
     staged_fiber = stage_src / "hle_fiber.cpp"
     _write_if_changed(staged_fiber, fiber_text)
 
-    # Stage PS5-optimized nvn_copy_behind.h (read snapshot from cached guest RAM s.from instead of GPU ring s.to!)
-    # and nvn_vk.cpp (position HUD top-left when menu is closed, centered when menu is open) without mutating upstream.
+    # Stage PS5-patched NVN headers & sources into ps5_stage_src/nvn/ without mutating third_party/upstream/.
     stage_nvn = stage_src / "nvn"
     stage_nvn.mkdir(parents=True, exist_ok=True)
-    cb_hdr = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_copy_behind.h").read_text(encoding="utf-8")
-    cb_hdr_patched = cb_hdr.replace(
-        "if (s.snapshot) std::memcpy(s.snapshot, s.to, size_t(s.bytes));",
-        "if (s.snapshot) std::memcpy(s.snapshot, s.from, size_t(s.bytes));",
-        1,
-    )
-    _write_if_changed(stage_nvn / "nvn_copy_behind.h", cb_hdr_patched)
+    upstream_nvn = UPSTREAM_ROOT / "runtime/src/nvn"
+    for hdr_path in sorted(list(upstream_nvn.glob("*.h")) + list(upstream_nvn.glob("*.inc"))):
+        raw_hdr = hdr_path.read_text(encoding="utf-8")
+        if hdr_path.name == "nvn.h":
+            m_trep = "inline thread_local ReplayThread t_replay;"
+            m_tl = "        thread_local Slot table[4096];"
+            m_get_end = "    e = {guest, gen, mark, p};\n    return p;\n}"
+            m_pool = "MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset);"
+            for m in (m_trep, m_tl, m_get_end, m_pool):
+                if m not in raw_hdr:
+                    raise RuntimeError(f"Expected marker {m!r} not found in nvn.h")
+            raw_hdr = raw_hdr.replace(
+                m_trep,
+                "inline thread_local ReplayThread t_replay;\n"
+                "inline ReplayThread g_ps5_replay_thread{};  /* Single active replay under gpu_lock() */",
+                1,
+            )
+            raw_hdr = raw_hdr.replace(
+                m_tl,
+                "#if defined(__PROSPERO__)\n"
+                "        /* Guarded by ReplayScope + gpu_lock() (single replay thread): skip __emutls_get_address */\n"
+                "        static Slot table[4096];\n"
+                "#else\n"
+                "        thread_local Slot table[4096];\n"
+                "#endif",
+                1,
+            )
+            get_replay_fn = (
+                "    e = {guest, gen, mark, p};\n"
+                "    return p;\n"
+                "}\n\n"
+                "/* Separate ODR-safe replay-only lookup: eliminates all __emutls_get_address calls under gpu_lock(). */\n"
+                "template <typename T>\n"
+                "T* get_replay(uint64_t guest) {\n"
+                "#if defined(__PROSPERO__)\n"
+                "    const ReplayThread& rt = g_ps5_replay_thread;\n"
+                "    if (uint64_t serial = rt.serial; serial && rt.mark && resolve_cache_on()) {\n"
+                "        struct Slot { uint64_t guest = 0, serial = 0; T* object = nullptr; };\n"
+                "        static Slot table[4096];\n"
+                "        static const bool wide = micro_resolve();\n"
+                "        Slot& s = wide ? table[(((guest >> 4) * 0x9E3779B97F4A7C15ull) >> 52) & 4095]\n"
+                "                       : table[((guest >> 4) ^ (guest >> 14)) & 1023];\n"
+                "        if (s.serial == serial && s.guest == guest) return s.object;\n"
+                "        T* p;\n"
+                "        {\n"
+                "            std::shared_lock lk(objects_lock());\n"
+                "            p = dynamic_cast<T*>(find_object(guest, rt.mark));\n"
+                "        }\n"
+                "        if (p) s = {guest, serial, p};\n"
+                "        return p;\n"
+                "    }\n"
+                "    struct Entry { uint64_t guest = 0, generation = 0, mark = 0; T* object = nullptr; };\n"
+                "    static Entry cache[8];\n"
+                "    ObjectsLock& ol = objects_lock();\n"
+                "    uint64_t gen = ol.generation.load(std::memory_order_acquire), mark = rt.mark;\n"
+                "    Entry& e = cache[((guest >> 3) ^ (guest >> 11)) & 7];\n"
+                "    if (e.generation == gen && e.guest == guest && e.mark == mark) return e.object;\n"
+                "    T* p;\n"
+                "    {\n"
+                "        std::shared_lock lk(ol);\n"
+                "        p = dynamic_cast<T*>(find_object(guest, mark));\n"
+                "    }\n"
+                "    e = {guest, gen, mark, p};\n"
+                "    return p;\n"
+                "#else\n"
+                "    return get<T>(guest);\n"
+                "#endif\n"
+                "}"
+            )
+            raw_hdr = raw_hdr.replace(m_get_end, get_replay_fn, 1)
+            raw_hdr = raw_hdr.replace(
+                m_pool,
+                m_pool + "\nMemoryPool* pool_at_gpu_replay(uint64_t gpu, uint64_t* offset);",
+                1,
+            )
+        elif hdr_path.name == "nvn_draw_state.h":
+            m_stale = "bool written_texture_stale(const Texture& t, const GpuImage& img);"
+            m_gather = "uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders);"
+            for m in (m_stale, m_gather):
+                if m not in raw_hdr:
+                    raise RuntimeError(f"Expected marker {m!r} not found in nvn_draw_state.h")
+            raw_hdr = raw_hdr.replace(
+                m_stale,
+                m_stale + "\nuint64_t written_write_version();",
+                1,
+            )
+            raw_hdr = raw_hdr.replace(
+                m_gather,
+                m_gather + "\nuint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout);",
+                1,
+            )
+        elif hdr_path.name == "nvn_shaders.h":
+            m_prog = "bool program_require_complete(uint64_t program, uint32_t selected_mask);"
+            if m_prog not in raw_hdr:
+                raise RuntimeError(f"Expected marker {m_prog!r} not found in nvn_shaders.h")
+            raw_hdr = raw_hdr.replace(
+                m_prog,
+                m_prog
+                + "\nbool program_require_complete_replay(uint64_t program, uint32_t selected_mask);"
+                + "\nstruct ShaderInfo;"
+                + "\nconst std::vector<const ShaderInfo*>* program_shaders_replay(uint64_t program);",
+                1,
+            )
+        elif hdr_path.name == "nvn_vk.h":
+            m_inc = "#include <functional>\n"
+            m_pc = "VkPipelineCache pipeline_cache();"
+            for m in (m_inc, m_pc):
+                if m not in raw_hdr:
+                    raise RuntimeError(f"Expected marker {m!r} not found in nvn_vk.h")
+            if "#include <mutex>" not in raw_hdr:
+                raw_hdr = raw_hdr.replace(m_inc, m_inc + "#include <mutex>\n", 1)
+            raw_hdr = raw_hdr.replace(m_pc, m_pc + "\nstd::mutex& radv_pipeline_lock();", 1)
+        _write_if_changed(stage_nvn / hdr_path.name, raw_hdr)
 
+    replay_only_units = {
+        "runtime/src/nvn/nvn_buffer_copy.cpp",
+        "runtime/src/nvn/nvn_clears.cpp",
+        "runtime/src/nvn/nvn_cmd_replay.cpp",
+        "runtime/src/nvn/nvn_copy.cpp",
+        "runtime/src/nvn/nvn_draw.cpp",
+        "runtime/src/nvn/nvn_draw_state.cpp",
+        "runtime/src/nvn/nvn_image.cpp",
+        "runtime/src/nvn/nvn_indirect.cpp",
+        "runtime/src/nvn/nvn_replay.cpp",
+        "runtime/src/nvn/nvn_sets.cpp",
+        "runtime/src/nvn/nvn_stencil.cpp",
+    }
     staged_nvn_map: dict[str, Path] = {}
-    for cb_user in (
+    for nvn_unit in (
+        "runtime/src/nvn/nvn_binds.cpp",
+        "runtime/src/nvn/nvn_buffer_copy.cpp",
+        "runtime/src/nvn/nvn_clears.cpp",
+        "runtime/src/nvn/nvn_cmd.cpp",
+        "runtime/src/nvn/nvn_cmd_replay.cpp",
+        "runtime/src/nvn/nvn_copy.cpp",
         "runtime/src/nvn/nvn_dedup.cpp",
+        "runtime/src/nvn/nvn_draw.cpp",
         "runtime/src/nvn/nvn_draw_state.cpp",
         "runtime/src/nvn/nvn_frames.cpp",
+        "runtime/src/nvn/nvn_image.cpp",
+        "runtime/src/nvn/nvn_incarnation.cpp",
+        "runtime/src/nvn/nvn_indirect.cpp",
+        "runtime/src/nvn/nvn_kept.cpp",
+        "runtime/src/nvn/nvn_objects.cpp",
+        "runtime/src/nvn/nvn_pipeline.cpp",
+        "runtime/src/nvn/nvn_pipeline_cache.cpp",
+        "runtime/src/nvn/nvn_program.cpp",
+        "runtime/src/nvn/nvn_raster.cpp",
+        "runtime/src/nvn/nvn_renderpass.cpp",
         "runtime/src/nvn/nvn_replay.cpp",
+        "runtime/src/nvn/nvn_sampler.cpp",
+        "runtime/src/nvn/nvn_sets.cpp",
+        "runtime/src/nvn/nvn_state.cpp",
+        "runtime/src/nvn/nvn_stencil.cpp",
         "runtime/src/nvn/nvn_upload.cpp",
         "runtime/src/nvn/nvn_written.cpp",
     ):
-        dst = stage_nvn / Path(cb_user).name
-        raw_text = (UPSTREAM_ROOT / cb_user).read_text(encoding="utf-8")
+        dst = stage_nvn / Path(nvn_unit).name
+        raw_text = (UPSTREAM_ROOT / nvn_unit).read_text(encoding="utf-8")
+        if nvn_unit in replay_only_units:
+            raw_text = re.sub(r"(?<!::)(?<!\.)\bget<", "get_replay<", raw_text)
+        if nvn_unit == "runtime/src/nvn/nvn_sets.cpp":
+            m_fast_slot = "    VkSampler vk_sampler[2] = {};  // sampler_for(sampler, shadow), once a binding asked\n};"
+            m_slot_miss = "        s.object = s.texture ? get_replay<Texture>(s.texture) : nullptr;"
+            m_ubo_pad = "                    bool indexed = b.set == 0 && b.binding < 64 && (dynamic_uniform_bindings(s) >> b.binding & 1);"
+            m_build_tex = (
+                "    const DrawTextures& t = g_textures;\n"
+                "    for (size_t k = 0; k < t.bindings.size(); k++) {\n"
+                "        auto [s, b] = t.bindings[k];\n"
+                "        const ResolvedTexture r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};\n"
+                "        VkDescriptorImageInfo ii{};\n"
+                "        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
+                "        ii.imageView = r.texture ? sampled_view(cb, r.texture, b->image, &r.view, &ii.imageLayout)\n"
+                "                                 : dummy_view(cb, b->image);\n"
+                "        ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, b->image.depth);\n"
+                "        images.push_back(ii);\n"
+                "        record(2, b->binding, VkDescriptorType(b->type), images.size() - 1);\n"
+                "    }"
+            )
+            m_gather_fn = (
+                "uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {\n"
+                "    DrawTextures& t = g_textures;\n"
+                "    if (draw_slow(kSlowScratch))\n"
+                "        t = DrawTextures{};\n"
+                "    else\n"
+                "        t.bindings.clear();\n"
+                "    const ProgramLayout& layout = program_layout(shaders);\n"
+                "    const auto& sampled = layout.sampled;\n"
+                "    for (const ProgramBinding& ref : sampled) t.bindings.push_back({ref.shader, ref.binding});\n"
+                "    uint32_t out = layout.images.empty() ? 0 : kNeedBreak;  // storage images change layout\n"
+                "    t.handles.assign(t.bindings.size(), 0);\n"
+                "    t.resolved.assign(t.bindings.size(), ResolvedTexture{});\n"
+                "    const uint64_t submit_ns = submit_start_ns();\n"
+                "    for (size_t k = 0; k < t.bindings.size(); k++) {\n"
+                "        const DescriptorBinding* b = sampled[k].binding;\n"
+                "        const int st = sampled[k].stage;\n"
+                "        uint64_t handle = 0;\n"
+                "        if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)\n"
+                "            handle = g_state.textures[st][b->nvn.index];\n"
+                "        else if (b->nvn.source == NvnSource::HandleInUniform && b->nvn.bank >= 3) {\n"
+                "            const Range& r = g_state.uniforms[st][b->nvn.bank - 3];\n"
+                "            const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;\n"
+                "            if (p && uint64_t(b->nvn.word) * 4 + 4 <= r.size) handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);\n"
+                "        }\n"
+                "        t.handles[k] = handle;\n"
+                "        ResolvedTexture& r = t.resolved[k];\n"
+                "        uint64_t texture = 0;\n"
+                "        // A pool entry naming a texture that no longer exists samples the dummy, like no texture: it ended the\n"
+                "        // render pass at every draw (~1.4M times in a run, docs/archive/nvn/DEBUG.md #34).\n"
+                "        if (HandleSlot* slot = handle_slot(handle)) {\n"
+                "            if (slot->object) texture = slot->texture, slot->object->last_sampled = submit_ns;\n"
+                "            r.sampler = slot->sampler, r.view = slot->view;\n"
+                "            VkSampler& vk = slot->vk_sampler[b->image.depth ? 1 : 0];  // the same for every draw: a cache key built\n"
+                "            if (!vk) vk = sampler_for(slot->sampler, b->image.depth);  // per binding otherwise (nvn_sampler.cpp)\n"
+                "            r.vk_sampler = vk;\n"
+                "        } else {\n"
+                "            lookup_handle(handle, texture, r.sampler, &r.view);\n"
+                "            if (Texture* sampled = texture ? get_replay<Texture>(texture) : nullptr)\n"
+                "                sampled->last_sampled = submit_ns;\n"
+                "            else\n"
+                "                texture = 0;\n"
+                "        }\n"
+                "        r.texture = texture;\n"
+                "        if (texture ? !sampled_ready(texture) : !dummy_ready(b->image)) out |= kNeedBreak;\n"
+                "        if (!texture) continue;\n"
+                "        GpuImage* img = image_of(texture);\n"
+                "        if (img && reads_stencil(texture, *img, &r.view)) out |= kNeedBreak;  // widened by a dispatch (nvn_stencil.cpp)\n"
+                "        // Sampling one of the open pass's targets (a depth buffer read back by the character lighting) needs what\n"
+                "        // was rendered stored first: a fresh pass. SetRenderTargets used to end every pass, which did this by chance\n"
+                "        // (docs/archive/nvn/DEBUG.md #35). Only when a draw of this pass wrote it (pass_wrote, nvn_draw.cpp).\n"
+                "        if (pass_wrote(img)) out |= kNeedBreak;\n"
+                "        if (clears_pending_image(img)) out |= kNeedBreak | kSampledPending;\n"
+                "    }\n"
+                "    return out;\n"
+                "}"
+            )
+            m_shared_idx = "    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) in.index = dedup_upload(p, bytes, bytes, 16, async_gpu());"
+            for marker in (
+                "t_replay.mark",
+                "constexpr uint32_t kHandleSlots = 2048;",
+                "constexpr uint32_t kSetSlots = 8192;",
+                m_fast_slot,
+                m_slot_miss,
+                m_ubo_pad,
+                m_build_tex,
+                m_gather_fn,
+                m_shared_idx,
+            ):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_sets.cpp")
+            raw_text = raw_text.replace("t_replay.mark", "g_ps5_replay_thread.mark")
+            raw_text = raw_text.replace(
+                "constexpr uint32_t kHandleSlots = 2048;",
+                "constexpr uint32_t kHandleSlots = 4096;",
+                1,
+            )
+            raw_text = raw_text.replace(
+                "constexpr uint32_t kSetSlots = 8192;",
+                "constexpr uint32_t kSetSlots = 16384;",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_fast_slot,
+                "    VkSampler vk_sampler[2] = {};  // sampler_for(sampler, shadow), once a binding asked\n"
+                "    GpuImage* fast_img = nullptr;\n"
+                "    VkImageView fast_view = VK_NULL_HANDLE;\n"
+                "    VkImageLayout fast_layout = VK_IMAGE_LAYOUT_UNDEFINED;\n"
+                "    uint32_t fast_shape = 0;\n"
+                "    uint64_t fast_write_ver = UINT64_MAX;\n"
+                "};\n"
+                "struct FastSampled {\n"
+                "    VkImageView view = VK_NULL_HANDLE;\n"
+                "    VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
+                "    uint32_t slot_idx = UINT32_MAX;\n"
+                "};\n"
+                "std::vector<FastSampled> g_fast_sampled;",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_slot_miss,
+                m_slot_miss + "\n        if (s.object) s.object->last_sampled.store(submit_start_ns(), std::memory_order_relaxed);",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_ubo_pad,
+                "                    static const bool need_ubo_pad = pad_min(0x1000) != 16;\n"
+                "                    bool indexed = need_ubo_pad && b.set == 0 && b.binding < 64 && (dynamic_uniform_bindings(s) >> b.binding & 1);",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_build_tex,
+                "    const DrawTextures& t = g_textures;\n"
+                "    static const ResolvedTexture kEmptyResolved{};\n"
+                "    for (size_t k = 0; k < t.bindings.size(); k++) {\n"
+                "        auto [s, b] = t.bindings[k];\n"
+                "        const ResolvedTexture& r = k < t.resolved.size() ? t.resolved[k] : kEmptyResolved;\n"
+                "        VkDescriptorImageInfo ii{};\n"
+                "        if (k < g_fast_sampled.size() && g_fast_sampled[k].view != VK_NULL_HANDLE) {\n"
+                "            ii.imageLayout = g_fast_sampled[k].layout;\n"
+                "            ii.imageView = g_fast_sampled[k].view;\n"
+                "        } else {\n"
+                "            ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
+                "            ii.imageView = r.texture ? sampled_view(cb, r.texture, b->image, &r.view, &ii.imageLayout)\n"
+                "                                     : dummy_view(cb, b->image);\n"
+                "            if (k < g_fast_sampled.size() && g_fast_sampled[k].slot_idx < kHandleSlots &&\n"
+                "                ii.imageView != VK_NULL_HANDLE) {\n"
+                "                HandleSlot& hs = g_handle_slots[g_fast_sampled[k].slot_idx];\n"
+                "                if (hs.generation == g_handle_generation && hs.texture == r.texture &&\n"
+                "                    hs.object && hs.object->image) {\n"
+                "                    GpuImage* hi = hs.object->image.get();\n"
+                "                    const VkImageLayout expect =\n"
+                "                        hi->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
+                "                    if (hi->layout == expect && ii.imageLayout == expect) {\n"
+                "                        hs.fast_img = hi;\n"
+                "                        hs.fast_view = ii.imageView;\n"
+                "                        hs.fast_layout = expect;\n"
+                "                        hs.fast_shape = (uint32_t(b->image.dim) << 2) |\n"
+                "                                        (uint32_t(b->image.arrayed ? 1 : 0) << 1) |\n"
+                "                                        uint32_t(b->image.depth ? 1 : 0);\n"
+                "                        hs.fast_write_ver = hi->rendered ? 0 : written_write_version();\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, b->image.depth);\n"
+                "        images.push_back(ii);\n"
+                "        record(2, b->binding, VkDescriptorType(b->type), images.size() - 1);\n"
+                "    }",
+                1,
+            )
+            new_gather_fn = (
+                "uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {\n"
+                "    DrawTextures& t = g_textures;\n"
+                "    if (draw_slow(kSlowScratch)) {\n"
+                "        t = DrawTextures{};\n"
+                "        g_fast_sampled.clear();\n"
+                "    } else {\n"
+                "        t.bindings.clear();\n"
+                "    }\n"
+                "    const auto& sampled = layout.sampled;\n"
+                "    t.bindings.reserve(sampled.size());\n"
+                "    for (const ProgramBinding& ref : sampled) t.bindings.push_back({ref.shader, ref.binding});\n"
+                "    uint32_t out = layout.images.empty() ? 0 : kNeedBreak;  // storage images change layout\n"
+                "    t.handles.resize(sampled.size());\n"
+                "    t.resolved.resize(sampled.size());\n"
+                "    g_fast_sampled.assign(sampled.size(), FastSampled{});\n"
+                "    const uint64_t submit_ns = submit_start_ns();\n"
+                "    static const bool fast_tex = !std::getenv(\"NX_TRACE_PRESENT\") && !std::getenv(\"NX_TRACE_VIDEO\") &&\n"
+                "                                 !std::getenv(\"NX_HASH_SMALL\");\n"
+                "    const uint64_t wver = written_write_version();\n"
+                "    for (size_t k = 0; k < sampled.size(); k++) {\n"
+                "        const DescriptorBinding* b = sampled[k].binding;\n"
+                "        const int st = sampled[k].stage;\n"
+                "        uint64_t handle = 0;\n"
+                "        if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)\n"
+                "            handle = g_state.textures[st][b->nvn.index];\n"
+                "        else if (b->nvn.source == NvnSource::HandleInUniform && b->nvn.bank >= 3) {\n"
+                "            const Range& r = g_state.uniforms[st][b->nvn.bank - 3];\n"
+                "            const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;\n"
+                "            if (p && uint64_t(b->nvn.word) * 4 + 4 <= r.size) handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);\n"
+                "        }\n"
+                "        t.handles[k] = handle;\n"
+                "        ResolvedTexture& r = t.resolved[k];\n"
+                "        uint64_t texture = 0;\n"
+                "        if (HandleSlot* slot = handle_slot(handle)) {\n"
+                "            texture = slot->object ? slot->texture : 0;\n"
+                "            VkSampler& vk = slot->vk_sampler[b->image.depth ? 1 : 0];\n"
+                "            if (!vk) vk = sampler_for(slot->sampler, b->image.depth);\n"
+                "            r.texture = texture;\n"
+                "            r.vk_sampler = vk;\n"
+                "            if (!vk) r.sampler = slot->sampler;\n"
+                "            if (fast_tex && slot->object) {\n"
+                "                GpuImage* img = slot->object->image.get();\n"
+                "                if (img && img->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !slot->object->stride &&\n"
+                "                    !slot->object->has_writes.load(std::memory_order_acquire)) {\n"
+                "                    const bool is_static_ready = !img->rendered && img->uploaded &&\n"
+                "                                                 img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&\n"
+                "                                                 !slot->object->dirty.load(std::memory_order_acquire);\n"
+                "                    const bool is_rendered_ready = img->rendered && img->layout == VK_IMAGE_LAYOUT_GENERAL;\n"
+                "                    if (is_static_ready || is_rendered_ready) {\n"
+                "                        const VkImageLayout want_layout =\n"
+                "                            is_rendered_ready ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;\n"
+                "                        const uint64_t check_wver = is_static_ready ? wver : 0;\n"
+                "                        const bool stale = (is_static_ready && slot->fast_write_ver != check_wver)\n"
+                "                                               ? written_texture_stale(*slot->object, *img)\n"
+                "                                               : false;\n"
+                "                        if (!stale) {\n"
+                "                            if (is_rendered_ready && pass_wrote(img)) out |= kNeedBreak;\n"
+                "                            const bool pending_clear = clears_pending_image(img);\n"
+                "                            if (pending_clear) out |= kNeedBreak | kSampledPending;\n"
+                "                            const uint32_t shape_key = (uint32_t(b->image.dim) << 2) |\n"
+                "                                                       (uint32_t(b->image.arrayed ? 1 : 0) << 1) |\n"
+                "                                                       uint32_t(b->image.depth ? 1 : 0);\n"
+                "                            if (!pending_clear && slot->fast_img == img && slot->fast_view != VK_NULL_HANDLE &&\n"
+                "                                slot->fast_layout == want_layout && slot->fast_shape == shape_key) {\n"
+                "                                if (is_static_ready) slot->fast_write_ver = check_wver;\n"
+                "                                g_fast_sampled[k].view = slot->fast_view;\n"
+                "                                g_fast_sampled[k].layout = want_layout;\n"
+                "                                continue;\n"
+                "                            }\n"
+                "                            r.view = slot->view;\n"
+                "                            if (!pending_clear) g_fast_sampled[k].slot_idx = uint32_t(slot - g_handle_slots);\n"
+                "                            continue;\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "            r.view = slot->view;\n"
+                "        } else {\n"
+                "            r = ResolvedTexture{};\n"
+                "            lookup_handle(handle, texture, r.sampler, &r.view);\n"
+                "            if (Texture* sobj = texture ? get_replay<Texture>(texture) : nullptr)\n"
+                "                sobj->last_sampled.store(submit_ns, std::memory_order_relaxed);\n"
+                "            else\n"
+                "                texture = 0;\n"
+                "            r.texture = texture;\n"
+                "        }\n"
+                "        if (texture ? !sampled_ready(texture) : !dummy_ready(b->image)) out |= kNeedBreak;\n"
+                "        if (!texture) continue;\n"
+                "        GpuImage* img = image_of(texture);\n"
+                "        if (img && reads_stencil(texture, *img, &r.view)) out |= kNeedBreak;\n"
+                "        if (pass_wrote(img)) out |= kNeedBreak;\n"
+                "        if (clears_pending_image(img)) out |= kNeedBreak | kSampledPending;\n"
+                "    }\n"
+                "    return out;\n"
+                "}\n\n"
+                "uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {\n"
+                "    return gather_textures(shaders, program_layout(shaders));\n"
+                "}"
+            )
+            raw_text = raw_text.replace(m_gather_fn, new_gather_fn, 1)
+            raw_text = raw_text.replace(
+                m_shared_idx,
+                "    if (!written_read(cb, p, bytes, bytes, index_size(c.mask), in.index)) {\n"
+                "        auto* kept = kept_hooks().upload;\n"
+                "        if (!(kept && kept(p, bytes, bytes, in.index, true)))\n"
+                "            in.index = dedup_upload(p, bytes, bytes, 16, async_gpu());\n"
+                "    }",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_pipeline.cpp":
+            m_inc_thread = "#include <thread>"
+            m_dirty_xchg = (
+                "    bool dirty = t->dirty.exchange(false);\n"
+                "    uint64_t dirty_lo = t->dirty_lo.exchange(UINT64_MAX), dirty_hi = t->dirty_hi.exchange(0);\n"
+                "    if (dirty_hi <= dirty_lo) dirty_lo = 0, dirty_hi = UINT64_MAX;  // marked without a range: all of it"
+            )
+            m_compile = (
+                "    const uint64_t t0 = plat::monotonic_ns();\n"
+                "    if (vk_graphics_pipeline_library()) p = compile_libraries(b);\n"
+                "    VkResult made = VK_SUCCESS;\n"
+                "    if (!p) made = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &b.ci, nullptr, &p);\n"
+                "    note_pipeline_created(plat::monotonic_ns() - t0, t_worker);"
+            )
+            m_compute = "        if (p_vkCreateComputePipelines(vk_device(), pipeline_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) {"
+            m_pool_loop = (
+                "        for (unsigned i = 0; i < pl->threads; i++)\n"
+                "            std::thread([pl] {\n"
+                "                t_worker = true;\n"
+                "                for (;;) {\n"
+                "                    std::shared_ptr<PipeTask> t;\n"
+                "                    {\n"
+                "                        std::unique_lock lk(pl->m);\n"
+                "                        pl->cv.wait(lk, [&] { return !pl->q.empty(); });\n"
+                "                        t = std::move(pl->q.front());\n"
+                "                        pl->q.pop_front();\n"
+                "                    }\n"
+                "                    t->run();\n"
+                "                }\n"
+                "            }).detach();"
+            )
+            for marker in (
+                m_inc_thread,
+                "get<Texture>(",
+                "ViewHit g_view_hits[256];",
+                "ViewHit& hit = g_view_hits[(h ^ h >> 8) & 255];",
+                m_dirty_xchg,
+                m_compile,
+                m_compute,
+                m_pool_loop,
+            ):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_pipeline.cpp")
+            raw_text = raw_text.replace(
+                m_inc_thread,
+                m_inc_thread
+                + "\n#if defined(__PROSPERO__)\n"
+                "#include <pthread.h>\n"
+                "extern \"C\" {\n"
+                "int32_t scePthreadRename(pthread_t thread, const char* name);\n"
+                "int32_t scePthreadSetprio(pthread_t thread, int prio);\n"
+                "}\n"
+                "#endif",
+                1,
+            )
+            raw_text = raw_text.replace("get<Texture>(", "get_replay<Texture>(")
+            raw_text = raw_text.replace("ViewHit g_view_hits[256];", "ViewHit g_view_hits[2048];", 1)
+            raw_text = raw_text.replace(
+                "ViewHit& hit = g_view_hits[(h ^ h >> 8) & 255];",
+                "ViewHit& hit = g_view_hits[(((h * 0x9E3779B97F4A7C15ull) >> 53) & 2047)];",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_dirty_xchg,
+                "    bool dirty = false;\n"
+                "    uint64_t dirty_lo = 0, dirty_hi = UINT64_MAX;\n"
+                "    if (t->dirty.load(std::memory_order_acquire)) {\n"
+                "        dirty = t->dirty.exchange(false);\n"
+                "        dirty_lo = t->dirty_lo.exchange(UINT64_MAX), dirty_hi = t->dirty_hi.exchange(0);\n"
+                "        if (dirty_hi <= dirty_lo) dirty_lo = 0, dirty_hi = UINT64_MAX;  // marked without a range: all of it\n"
+                "    }",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_compile,
+                "    const uint64_t t0 = plat::monotonic_ns();\n"
+                "    VkResult made = VK_SUCCESS;\n"
+                "    {\n"
+                "        std::lock_guard<std::mutex> radv_lk(radv_pipeline_lock());\n"
+                "        if (vk_graphics_pipeline_library()) p = compile_libraries(b);\n"
+                "        if (!p) made = p_vkCreateGraphicsPipelines(vk_device(), b.cache, 1, &b.ci, nullptr, &p);\n"
+                "    }\n"
+                "    note_pipeline_created(plat::monotonic_ns() - t0, t_worker);",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_compute,
+                "        VkResult cp_res = VK_SUCCESS;\n"
+                "        {\n"
+                "            std::lock_guard<std::mutex> radv_lk(radv_pipeline_lock());\n"
+                "            cp_res = p_vkCreateComputePipelines(vk_device(), pipeline_cache(), 1, &ci, nullptr, &p);\n"
+                "        }\n"
+                "        if (cp_res != VK_SUCCESS) {",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_pool_loop,
+                "        for (unsigned i = 0; i < pl->threads; i++) {\n"
+                "#if defined(__PROSPERO__)\n"
+                "            pthread_t tid{};\n"
+                "            pthread_attr_t attr;\n"
+                "            pthread_attr_init(&attr);\n"
+                "            pthread_attr_setstacksize(&attr, 4u << 20);\n"
+                "            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);\n"
+                "            auto entry = +[](void* vp) -> void* {\n"
+                "                auto* pool_ptr = static_cast<Pool*>(vp);\n"
+                "                scePthreadRename(pthread_self(), \"bayo3_pipe_wk\");\n"
+                "                scePthreadSetprio(pthread_self(), 730);\n"
+                "                t_worker = true;\n"
+                "                for (;;) {\n"
+                "                    std::shared_ptr<PipeTask> t;\n"
+                "                    {\n"
+                "                        std::unique_lock lk(pool_ptr->m);\n"
+                "                        pool_ptr->cv.wait(lk, [&] { return !pool_ptr->q.empty(); });\n"
+                "                        t = std::move(pool_ptr->q.front());\n"
+                "                        pool_ptr->q.pop_front();\n"
+                "                    }\n"
+                "                    t->run();\n"
+                "                }\n"
+                "                return nullptr;\n"
+                "            };\n"
+                "            if (pthread_create(&tid, &attr, entry, pl) != 0)\n"
+                "                log(\"nvn/vk: pthread_create(bayo3_pipe_wk) failed\");\n"
+                "            pthread_attr_destroy(&attr);\n"
+                "#else\n"
+                + m_pool_loop
+                + "\n#endif\n        }",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_pipeline_cache.cpp":
+            m_pc_def = "VkPipelineCache pipeline_cache() {"
+            m_pc_saved = "    const size_t saved = g_saved_size.load(std::memory_order_relaxed);"
+            m_fwrite = '    if (FILE* f = plat::fopen_utf8(tmp, "wb")) {'
+            m_since = "    if (++since_save >= 20 && (quiet || since_save >= 120)) {"
+            for marker in (m_pc_def, m_pc_saved, m_fwrite, m_since):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_pipeline_cache.cpp")
+            raw_text = raw_text.replace(
+                m_pc_def,
+                "std::mutex& radv_pipeline_lock() {\n"
+                "    static auto* m = new std::mutex;\n"
+                "    return *m;\n"
+                "}\n\n"
+                + m_pc_def,
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_pc_saved,
+                "    std::unique_lock<std::mutex> radv_lk(radv_pipeline_lock(), std::try_to_lock);\n"
+                "    if (!radv_lk.owns_lock()) return;\n"
+                + m_pc_saved,
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_fwrite,
+                "    std::vector<char> io_buf(1u << 20);\n"
+                + m_fwrite
+                + "\n        std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_since,
+                "    if (++since_save >= 60 && (quiet || since_save >= 180)) {",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_dedup.cpp":
+            m_slots = "constexpr uint32_t kFrontSlots = 4096;"
+            m_front = "if (wide) return g_front[(((uint64_t(p) >> 4) * 0x9E3779B97F4A7C15ull) >> 52) & (kFrontSlots - 1)];"
+            for marker in (m_slots, m_front):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_dedup.cpp")
+            raw_text = raw_text.replace(m_slots, "constexpr uint32_t kFrontSlots = 16384;", 1)
+            raw_text = raw_text.replace(
+                m_front,
+                "if (wide) return g_front[(((uint64_t(p) >> 4) * 0x9E3779B97F4A7C15ull) >> 50) & (kFrontSlots - 1)];",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_indirect.cpp":
+            m_pool = "auto* pool = pool_at_gpu(gpu, &offset);"
+            m_span = "struct Span { const uint8_t* p; uint64_t size; };"
+            m_vec = "std::vector<Span>"
+            m_brem_decl = "uint64_t buffer_remaining_at_gpu(uint64_t gpu);"
+            m_brem_call = "        uint64_t remaining = buffer_remaining_at_gpu(c.a[0]);"
+            m_ind_idx = "        in.index = read_spans(cb, indices, index_bytes);"
+            for marker in (m_pool, m_span, m_vec, m_brem_decl, m_brem_call, m_ind_idx):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_indirect.cpp")
+            raw_text = raw_text.replace(m_pool, "auto* pool = pool_at_gpu_replay(gpu, &offset);", 1)
+            raw_text = raw_text.replace(
+                m_brem_decl,
+                m_brem_decl + "\nuint64_t buffer_remaining_at_gpu_replay(uint64_t gpu);",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_brem_call,
+                "        uint64_t remaining = buffer_remaining_at_gpu_replay(c.a[0]);",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_ind_idx,
+                "        if (!index_generated && indices.size() == 1) {\n"
+                "            auto* kept = replay::kept_hooks().upload;\n"
+                "            if (!(kept && kept(indices[0].p, index_bytes, index_bytes, in.index, true)))\n"
+                "                in.index = replay::dedup_upload(indices[0].p, index_bytes, index_bytes, 16, async_gpu());\n"
+                "        } else {\n"
+                "            in.index = read_spans(cb, indices, index_bytes);\n"
+                "        }",
+                1,
+            )
+            raw_text = raw_text.replace(m_vec, "SmallSpans")
+            small_spans = (
+                "struct Span { const uint8_t* p; uint64_t size; };\n"
+                "struct SmallSpans {\n"
+                "    Span inline_buf[4]{};\n"
+                "    size_t count = 0;\n"
+                "    std::vector<Span> extra;\n"
+                "    void push_back(Span s) {\n"
+                "        if (extra.empty()) {\n"
+                "            if (count < 4) { inline_buf[count++] = s; return; }\n"
+                "            extra.assign(inline_buf, inline_buf + 4);\n"
+                "        }\n"
+                "        extra.push_back(s);\n"
+                "    }\n"
+                "    size_t size() const { return extra.empty() ? count : extra.size(); }\n"
+                "    const Span& operator[](size_t i) const { return extra.empty() ? inline_buf[i] : extra[i]; }\n"
+                "    struct Iter {\n"
+                "        const SmallSpans* owner;\n"
+                "        size_t i;\n"
+                "        Span operator*() const { return (*owner)[i]; }\n"
+                "        Iter& operator++() { ++i; return *this; }\n"
+                "        bool operator!=(const Iter& o) const { return i != o.i; }\n"
+                "    };\n"
+                "    Iter begin() const { return {this, 0}; }\n"
+                "    Iter end() const { return {this, size()}; }\n"
+                "};"
+            )
+            raw_text = raw_text.replace(m_span, small_spans, 1)
+        elif nvn_unit == "runtime/src/nvn/nvn_draw.cpp":
+            m_pool_draw = "    MemoryPool* p = pool_at_gpu(gpu, &off);"
+            m_gather_disp = "gather_textures(stages);"
+            m_gather_draw = "gather_textures(*shaders);"
+            for marker in (m_pool_draw, m_gather_disp, m_gather_draw, "program_require_complete("):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_draw.cpp")
+            raw_text = raw_text.replace(
+                m_pool_draw,
+                "#if defined(__PROSPERO__)\n"
+                "    MemoryPool* p = pool_at_gpu_replay(gpu, &off);\n"
+                "#else\n"
+                "    MemoryPool* p = pool_at_gpu(gpu, &off);\n"
+                "#endif",
+                1,
+            )
+            raw_text = raw_text.replace("program_require_complete(", "program_require_complete_replay(")
+            raw_text = raw_text.replace(m_gather_disp, "gather_textures(stages, layout);", 1)
+            raw_text = raw_text.replace(m_gather_draw, "gather_textures(*shaders, layout);", 1)
+        elif nvn_unit == "runtime/src/nvn/nvn_draw_state.cpp":
+            m_pshaders = "if (const auto* shaders = program_shaders(state.programs[stage]))"
+            if m_pshaders not in raw_text:
+                raise RuntimeError(f"Expected marker {m_pshaders!r} not found in nvn_draw_state.cpp")
+            raw_text = raw_text.replace(
+                m_pshaders,
+                "if (const auto* shaders = program_shaders_replay(state.programs[stage]))",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_program.cpp":
+            m_prog_end = (
+                "const std::vector<const ShaderInfo*>* program_shaders(uint64_t program) {\n"
+                "    auto* p = get<Program>(program);\n"
+                "    return p ? &p->shaders : nullptr;\n"
+                "}"
+            )
+            if m_prog_end not in raw_text:
+                raise RuntimeError(f"Expected marker {m_prog_end!r} not found in nvn_program.cpp")
+            raw_text = raw_text.replace(
+                m_prog_end,
+                m_prog_end
+                + "\n\nbool program_require_complete_replay(uint64_t program, uint32_t selected_mask) {\n"
+                "    if (!program) return true;\n"
+                "    static const bool strict = std::getenv(\"NX_STRICT_SHADERS\") != nullptr;\n"
+                "    if (auto* p = get_replay<Program>(program))\n"
+                "        for (const auto& stage : p->pending)\n"
+                "            if (stage.stage_mask & selected_mask) {\n"
+                "                if (strict)\n"
+                "                    fatal(\"nvn: program %llx cannot execute selected stage %#x: original shader %s (SPH %u, code %#x) \"\n"
+                "                          \"has no usable translation\", (unsigned long long)program, stage.stage_mask,\n"
+                "                          stage.hash.c_str(), stage.sph_type, stage.control.code_size);\n"
+                "                static int skipped = 0;\n"
+                "                if (skipped++ < 20 || skipped % 1000 == 0)\n"
+                "                    log(\"nvn: program %llx skipped: stage %#x shader %s (SPH %u, code %#x) has no usable translation \"\n"
+                "                        \"(%d such draws)\", (unsigned long long)program, stage.stage_mask, stage.hash.c_str(),\n"
+                "                        stage.sph_type, stage.control.code_size, skipped);\n"
+                "                return false;\n"
+                "            }\n"
+                "    return true;\n"
+                "}\n\n"
+                "const std::vector<const ShaderInfo*>* program_shaders_replay(uint64_t program) {\n"
+                "    auto* p = get_replay<Program>(program);\n"
+                "    return p ? &p->shaders : nullptr;\n"
+                "}",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_incarnation.cpp":
+            raw_text = raw_text.replace(
+                "    t_replay.serial = ++serial;",
+                "    t_replay.serial = ++serial;\n"
+                "#if defined(__PROSPERO__)\n"
+                "    g_ps5_replay_thread = t_replay;\n"
+                "#endif",
+                1,
+            ).replace(
+                "ReplayScope::~ReplayScope() { t_replay.mark = 0, t_replay.serial = 0; }",
+                "ReplayScope::~ReplayScope() {\n"
+                "    t_replay.mark = 0, t_replay.serial = 0;\n"
+                "#if defined(__PROSPERO__)\n"
+                "    g_ps5_replay_thread = {};\n"
+                "#endif\n"
+                "}",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_objects.cpp":
+            m_bov = "bool g_buffer_overlap = false;                          // two live buffers' GPU ranges meet: use the full scan"
+            m_btr = "    g_buffer_by_gpu.emplace(b.gpu, b.size);"
+            m_bun = "    if (g_buffer_by_guest.empty()) g_buffer_overlap = false;"
+            m_brem_end = "    return 0;\n}\n\nNX_HLE(\"nvnMemoryPoolInitialize\", MemoryPoolInitialize);"
+            fast_pool_fn = (
+                "    if (offset) *offset = gpu - p->gpu;\n"
+                "    return p;\n"
+                "}\n\n"
+                "MemoryPool* pool_at_gpu_replay(uint64_t gpu, uint64_t* offset) {\n"
+                "    struct Hit { uint64_t generation = 0, start = 0, size = 0; MemoryPool* pool = nullptr; };\n"
+                "    static Hit hits[64] = {};\n"
+                "    const uint64_t generation = g_pools_generation.load(std::memory_order_acquire);\n"
+                "    Hit& h = hits[(gpu >> 16) & 63];\n"
+                "    if (h.generation == generation && gpu - h.start < h.size) {\n"
+                "        if (offset) *offset = gpu - h.start;\n"
+                "        return h.pool;\n"
+                "    }\n"
+                "    std::lock_guard lk(g_gpu_lock);\n"
+                "    auto it = g_pools_by_gpu.upper_bound(gpu);\n"
+                "    if (it == g_pools_by_gpu.begin()) return nullptr;\n"
+                "    --it;\n"
+                "    MemoryPool* p = it->second;\n"
+                "    if (gpu - p->gpu >= p->size) return nullptr;\n"
+                "    h = {g_pools_generation.load(std::memory_order_relaxed), p->gpu, p->size, p};\n"
+                "    if (offset) *offset = gpu - p->gpu;\n"
+                "    return p;\n"
+                "}"
+            )
+            for marker in ("    if (offset) *offset = gpu - p->gpu;\n    return p;\n}", m_bov, m_btr, m_bun, m_brem_end):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_objects.cpp")
+            raw_text = raw_text.replace("    if (offset) *offset = gpu - p->gpu;\n    return p;\n}", fast_pool_fn, 1)
+            raw_text = raw_text.replace(m_bov, m_bov + "\nstd::atomic<uint64_t> g_buffer_generation{1};", 1)
+            raw_text = raw_text.replace(m_btr, m_btr + "\n    g_buffer_generation.fetch_add(1, std::memory_order_release);", 1)
+            raw_text = raw_text.replace(m_bun, m_bun + "\n    g_buffer_generation.fetch_add(1, std::memory_order_release);", 1)
+            raw_text = raw_text.replace(
+                m_brem_end,
+                "    return 0;\n"
+                "}\n\n"
+                "uint64_t buffer_remaining_at_gpu_replay(uint64_t gpu) {\n"
+                "    struct Hit { uint64_t gen = 0, gpu = 0, rem = 0; };\n"
+                "    static Hit hits[256] = {};\n"
+                "    const uint64_t gen = g_buffer_generation.load(std::memory_order_acquire);\n"
+                "    Hit& h = hits[(((gpu >> 4) * 0x9E3779B97F4A7C15ull) >> 56) & 255];\n"
+                "    if (h.gen == gen && h.gpu == gpu) return h.rem;\n"
+                "    const uint64_t rem = buffer_remaining_at_gpu(gpu);\n"
+                "    if (g_buffer_generation.load(std::memory_order_acquire) == gen) h = {gen, gpu, rem};\n"
+                "    return rem;\n"
+                "}\n\n"
+                "NX_HLE(\"nvnMemoryPoolInitialize\", MemoryPoolInitialize);",
+                1,
+            )
+        elif nvn_unit == "runtime/src/nvn/nvn_written.cpp":
+            m_tl_vec = "    thread_local std::vector<It> v;  // one thread replays one submit"
+            m_wb_loop = "    for (; k + 32 <= count; k += 32) block32(src + k, was + k, to + k);"
+            m_stale_flag = "bool g_spans_stale = false;"
+            m_touches = (
+                "bool touches_region(const uint8_t* p, uint64_t size) {\n"
+                "    if (g_spans_stale) {\n"
+                "        g_spans.clear();\n"
+                "        for (const auto& [lo, r] : g_regions) g_spans.push_back({lo, lo + r.size});\n"
+                "        g_spans_stale = false;\n"
+                "    }"
+            )
+            m_wover = (
+                "bool written_overlaps(const uint8_t* p, uint64_t size) {\n"
+                "    return p && size && !g_regions.empty() && !overlapping(p, size).empty();\n"
+                "}\n\n"
+                "uint64_t written_texture_version(const uint8_t* p, uint64_t size) {\n"
+                "    uint64_t version = 0;\n"
+                "    if (p && size && !written_separate())\n"
+                "        for (It it : overlapping(p, size)) version = std::max(version, it->second.version);\n"
+                "    return version;\n"
+                "}"
+            )
+            for marker in (m_tl_vec, m_wb_loop, m_stale_flag, m_touches, m_wover):
+                if marker not in raw_text:
+                    raise RuntimeError(f"Expected marker {marker!r} not found in nvn_written.cpp")
+            raw_text = raw_text.replace(
+                m_stale_flag,
+                "bool g_spans_stale = false;\nuintptr_t g_spans_min = 0, g_spans_max = 0;",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_touches,
+                "bool touches_region(const uint8_t* p, uint64_t size) {\n"
+                "    if (g_spans_stale) {\n"
+                "        g_spans.clear();\n"
+                "        for (const auto& [lo, r] : g_regions) g_spans.push_back({lo, lo + r.size});\n"
+                "        g_spans_min = g_spans.empty() ? 0 : reinterpret_cast<uintptr_t>(g_spans.front().lo);\n"
+                "        g_spans_max = g_spans.empty() ? 0 : reinterpret_cast<uintptr_t>(g_spans.back().hi);\n"
+                "        g_spans_stale = false;\n"
+                "    }\n"
+                "    if (g_spans.empty()) return false;\n"
+                "    const uintptr_t up = reinterpret_cast<uintptr_t>(p);\n"
+                "    if (up >= g_spans_max || (up < g_spans_min && size <= g_spans_min - up)) return false;",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_wover,
+                "bool written_overlaps(const uint8_t* p, uint64_t size) {\n"
+                "    return p && size && !g_regions.empty() && touches_region(p, size);\n"
+                "}\n\n"
+                "uint64_t written_texture_version(const uint8_t* p, uint64_t size) {\n"
+                "    uint64_t version = 0;\n"
+                "    if (p && size && !g_regions.empty() && !written_separate() && touches_region(p, size))\n"
+                "        for (It it : overlapping(p, size)) version = std::max(version, it->second.version);\n"
+                "    return version;\n"
+                "}\n\n"
+                "uint64_t written_write_version() { return g_write_version; }",
+                1,
+            )
+            raw_text = raw_text.replace(
+                m_tl_vec,
+                "#if defined(__PROSPERO__)\n"
+                "    static std::vector<It> v;  // one thread replays one submit\n"
+                "#else\n"
+                "    thread_local std::vector<It> v;  // one thread replays one submit\n"
+                "#endif",
+                1,
+            )
+            avx2_unroll = (
+                "#if defined(__AVX2__)\n"
+                "    for (; k + 128 <= count; k += 128) {\n"
+                "        _mm_prefetch(reinterpret_cast<const char*>(src + k + 256), _MM_HINT_NTA);\n"
+                "        _mm_prefetch(reinterpret_cast<const char*>(was + k + 256), _MM_HINT_T0);\n"
+                "        const __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k)),\n"
+                "                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(was + k)));\n"
+                "        const __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k + 32)),\n"
+                "                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(was + k + 32)));\n"
+                "        const __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k + 64)),\n"
+                "                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(was + k + 64)));\n"
+                "        const __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k + 96)),\n"
+                "                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(was + k + 96)));\n"
+                "        const __m256i any = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));\n"
+                "        if (_mm256_testz_si256(any, any)) continue;\n"
+                "        for (uint32_t j = 0; j < 128; j += 32) block32(src + k + j, was + k + j, to + k + j);\n"
+                "    }\n"
+                "#endif\n"
+                + m_wb_loop
+            )
+            raw_text = raw_text.replace(m_wb_loop, avx2_unroll, 1)
         _write_if_changed(dst, raw_text)
-        staged_nvn_map[cb_user] = dst
+        staged_nvn_map[nvn_unit] = dst
+
+    # Stage nvn_queue.cpp with live g_ps5_fps_cap support (instant 60 FPS / 30 FPS switching without restart)
+    nvn_q_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_queue.cpp").read_text(encoding="utf-8")
+    q_ns_marker = "namespace nx::nvn {"
+    q_floor_marker = (
+        "uint32_t present_interval_floor() {\n"
+        "    static const uint32_t floor_interval = [] {\n"
+        "        const char* e = std::getenv(\"NX_FPS_CAP\");"
+    )
+    q_floor_end = "    return floor_interval;\n}"
+    q_slot_marker = (
+        "    const bool capped = present_interval_floor() != 0;\n"
+        "    const int interval = (honor_interval || capped) ? requested : 1;"
+    )
+    if (
+        q_ns_marker not in nvn_q_src
+        or q_floor_marker not in nvn_q_src
+        or q_floor_end not in nvn_q_src
+        or q_slot_marker not in nvn_q_src
+    ):
+        raise RuntimeError("Expected markers not found in nvn_queue.cpp")
+    nvn_q_patched = nvn_q_src.replace(
+        q_ns_marker,
+        "#if defined(__PROSPERO__)\n"
+        "namespace nx::plat { extern std::atomic<int> g_ps5_fps_cap; }\n"
+        "#endif\n"
+        + q_ns_marker,
+        1,
+    )
+    nvn_q_patched = nvn_q_patched.replace(
+        q_floor_marker,
+        "uint32_t present_interval_floor() {\n"
+        "#if defined(__PROSPERO__)\n"
+        "    if (const char* e = std::getenv(\"NX_FPS_CAP\")) {\n"
+        "        const int fps = std::atoi(e);\n"
+        "        return (fps >= 1 && fps < 60) ? uint32_t((60 + fps - 1) / fps) : 0u;\n"
+        "    }\n"
+        "    const int fps = nx::plat::g_ps5_fps_cap.load(std::memory_order_relaxed);\n"
+        "    if (fps < 1 || fps >= 60) return 0u;\n"
+        "    return uint32_t((60 + fps - 1) / fps);\n"
+        "#else\n"
+        "    static const uint32_t floor_interval = [] {\n"
+        "        const char* e = std::getenv(\"NX_FPS_CAP\");",
+        1,
+    )
+    nvn_q_patched = nvn_q_patched.replace(
+        q_floor_end,
+        "    return floor_interval;\n#endif\n}",
+        1,
+    )
+    nvn_q_patched = nvn_q_patched.replace(
+        q_slot_marker,
+        "    const uint32_t floor_iv = present_interval_floor();\n"
+        "    const bool capped = floor_iv != 0;\n"
+        "    const int interval = (honor_interval || capped) ? std::max(requested, int(floor_iv)) : 1;",
+        1,
+    )
+    staged_nvn_q = stage_nvn / "nvn_queue.cpp"
+    _write_if_changed(staged_nvn_q, nvn_q_patched)
+    staged_nvn_map["runtime/src/nvn/nvn_queue.cpp"] = staged_nvn_q
 
     nvn_vk_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_vk.cpp").read_text(encoding="utf-8")
     nvn_vk_patched = nvn_vk_src.replace(
@@ -650,7 +1604,39 @@ __asm__(
     staged_movie = stage_src / "movie.cpp"
     _write_if_changed(staged_movie, movie_patched)
 
+    # Stage zero-bias b3_scene_clock.cpp: eliminates -4.500 frame (-150 ms) in-engine cutscene A/V desync
+    # caused by fixed-30 even=1.0f bias when running cutscenes at 60 FPS (due = 0.500).
+    sc_src = (UPSTREAM_ROOT / "runtime/src/b3_scene_clock.cpp").read_text(encoding="utf-8")
+    m_scene_step = (
+        "float scene_step(float* owed, float due, float even) {\n"
+        "    float o = *owed + due - even, k = even;\n"
+        "    if (o > 90.0f) o = 90.0f;\n"
+        "    if (o > even) k += (o - even) / 8.0f; else if (o < -even) k += (o + even) / 8.0f;\n"
+        "    if (k > 2.0f) k = 2.0f;\n"
+        "    *owed = o + even - k;\n"
+        "    return k;\n"
+        "}"
+    )
+    if m_scene_step not in sc_src:
+        raise RuntimeError("Expected marker scene_step() not found in b3_scene_clock.cpp")
+    sc_patched = sc_src.replace(
+        m_scene_step,
+        "float scene_step(float* owed, float due, float /*even*/) {\n"
+        "    float target = *owed + due;\n"
+        "    if (target > 90.0f) target = 90.0f;\n"
+        "    float k = due + (*owed) / 8.0f;\n"
+        "    if (k > 2.0f) k = 2.0f;\n"
+        "    if (k < 0.0f) k = 0.0f;\n"
+        "    *owed = target - k;\n"
+        "    return k;\n"
+        "}",
+        1,
+    )
+    staged_scene_clock = stage_src / "b3_scene_clock.cpp"
+    _write_if_changed(staged_scene_clock, sc_patched)
+
     all_objs: list[Path] = []
+    hot_nvn_units = set(staged_nvn_map.keys()) - {"runtime/src/nvn/nvn_caps.cpp"}
     for rel in UPSTREAM_RUNTIME_SOURCES:
         if rel == "runtime/src/svc_opus.cpp":
             src = staged_opus
@@ -658,13 +1644,16 @@ __asm__(
             src = staged_fiber
         elif rel == "runtime/src/movie.cpp":
             src = staged_movie
+        elif rel == "runtime/src/b3_scene_clock.cpp":
+            src = staged_scene_clock
         elif rel in staged_nvn_map:
             src = staged_nvn_map[rel]
         else:
             src = UPSTREAM_ROOT / rel
         obj = obj_root / "rt" / (rel.replace("/", "_") + ".o")
         obj.parent.mkdir(parents=True, exist_ok=True)
-        lines.append(f"build {_ninja_escape(obj)}: cxx_rt {_ninja_escape(src)}")
+        rule = "cxx_rt_hot" if rel in hot_nvn_units else "cxx_rt"
+        lines.append(f"build {_ninja_escape(obj)}: {rule} {_ninja_escape(src)}")
         all_objs.append(obj)
 
     for rel in PS5_CPP_SOURCES:

@@ -175,3 +175,59 @@ def test_movie_ps5_rule_of_five_and_single_threaded_vp9() -> None:
 def test_hud_menu_has_cloudiny_github_credit() -> None:
     src = (PROJECT_ROOT / "ps5" / "hud_menu_ps5.cpp").read_text(encoding="utf-8")
     assert "GITHUB.COM/CLOUDINY" in src
+
+
+def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
+    plat_src = (PROJECT_ROOT / "ps5" / "platform_ps5.cpp").read_text(encoding="utf-8")
+    assert 'setenv("NX_EARLY_COMPLETE", "1", 0);' in plat_src
+    assert 'setenv("NX_RECORD_COMPACT", "1", 0);' in plat_src
+    assert 'setenv("NX_RECORD_BATCH", "1", 0);' in plat_src
+    assert 'setenv("NX_PRESENT_QUEUE", "4", 0);' in plat_src
+    assert 'setenv("NX_MICRO", "1", 0);' in plat_src
+    assert 'setenv("NX_CRASH_NVN", "0", 0);' in plat_src
+    assert 'setenv("NX_REPLAY_CUTS", "all", 0);' in plat_src
+    assert 'setenv("NX_SPLIT_EXACT", "1", 0);' in plat_src
+    assert 'setenv("NX_CLEARS_TRANSFER", "1", 0);' in plat_src
+    assert 'setenv("NX_DYNAMIC_UBO", "1", 0);' in plat_src
+    assert 'setenv("NX_INDIRECT_PROF", "1", 0);' in plat_src
+    assert 'setenv("NX_SCENE_PROBE", "60", 0);' in plat_src
+    assert 'setenv("NX_DEFER_WRITEBACK"' not in plat_src
+    assert 'setenv("NX_DESCRIPTOR_TEMPLATE"' not in plat_src
+
+    menu_src = (PROJECT_ROOT / "ps5" / "hud_menu_ps5.cpp").read_text(encoding="utf-8")
+    assert "std::atomic<int> g_ps5_fps_cap{60};" in menu_src
+    assert '{"60 FPS", "30 FPS", "30 + FG 2X"}' in menu_src
+    assert '"< %s >"' in menu_src
+
+    build_src = (PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py").read_text(encoding="utf-8")
+    assert "g_ps5_fps_cap.load" in build_src
+    assert "static Slot table[4096];" in build_src
+    assert "T* get_replay(uint64_t guest)" in build_src
+    assert "NX_REPLAY_ONLY_TU" not in build_src
+    assert "pool_at_gpu_replay" in build_src
+    assert "cxx_rt_hot" in build_src
+    assert "g_view_hits[2048]" in build_src
+    assert "kFrontSlots = 16384" in build_src
+    assert "kHandleSlots = 4096" in build_src
+    assert "kSetSlots = 16384" in build_src
+    assert "SmallSpans" in build_src
+    assert "_mm256_xor_si256" in build_src and "_mm_prefetch" in build_src
+    assert "nvn_renderpass.cpp" in build_src and "nvn_stencil.cpp" in build_src
+    assert "nvn_program.cpp" in build_src
+    assert "program_require_complete_replay" in build_src
+    assert "program_shaders_replay" in build_src
+    assert "buffer_remaining_at_gpu_replay" in build_src
+    assert "written_write_version" in build_src
+    assert "g_fast_sampled" in build_src
+    assert "g_spans_min" in build_src
+    assert "need_ubo_pad" in build_src
+    assert 'setenv("NX_PIPE_PREWARM", "0", 0);' in plat_src
+    assert 'setenv("NX_PIPE_THREADS", "1", 0);' in plat_src
+    assert 'setenv("NX_ASYNC_PIPELINES", "1", 0);' in plat_src
+    assert 'setenv("NX_EXTENDED_DYNAMIC_STATE", "1", 0);' in plat_src
+    assert "b3_scene_clock.cpp" in build_src
+    assert "radv_pipeline_lock" in build_src
+    assert "nvn_pipeline_cache.cpp" in build_src
+    assert "bayo3_pipe_wk" in build_src
+    assert "4u << 20" in build_src
+    assert "try_to_lock" in build_src
