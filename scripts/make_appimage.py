@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -144,7 +145,7 @@ set -euo pipefail
 APPDIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
 SHARE_ROOT="$APPDIR/usr/share/{share_dirname}"
 
-export PYTHONPATH="$SHARE_ROOT${{PYTHONPATH:+:$PYTHONPATH}}"
+export PYTHONPATH="$SHARE_ROOT:$SHARE_ROOT/_pydeps${{PYTHONPATH:+:$PYTHONPATH}}"
 export PYTHONSAFEPATH=1
 export PYTHONDONTWRITEBYTECODE=1
 export {ENV_PREFIX}_APPIMAGE_ROOT="$SHARE_ROOT"
@@ -232,6 +233,14 @@ def stage_appdir(
         src_doc = PROJECT_ROOT / doc_name
         if src_doc.is_file():
             shutil.copy2(src_doc, share_root / doc_name)
+
+    # Bundle pure-Python + ctypes capstone package so the AArch64->C++20 static lifter runs
+    # out of the box under any host /usr/bin/python3 (3.10-3.14) without system pip installs.
+    cap_spec = importlib.util.find_spec("capstone")
+    if cap_spec and cap_spec.submodule_search_locations:
+        cap_src = Path(next(iter(cap_spec.submodule_search_locations)))
+        if cap_src.is_dir():
+            _copy_clean_tree(cap_src, share_root / "_pydeps" / "capstone")
 
     (share_root / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy2(PROJECT_ROOT / "docs" / "ps5_vk_caps.json", share_root / "docs" / "ps5_vk_caps.json")
