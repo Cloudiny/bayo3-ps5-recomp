@@ -246,3 +246,12 @@ def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
     assert "bayo3_pipe_wk" in build_src
     assert "4u << 20" in build_src
     assert "try_to_lock" in build_src
+
+    # Overlay auto-pause pulse + continuous audio drain while muted (cutscene A/V sync)
+    assert "g_ps5_request_native_pause" in menu_src
+    assert "g_ps5_request_native_pause" in plat_src
+    assert "p.buttons = kPlus;" in plat_src
+    drain_section = plat_src.split("void *audio_drain_thread", 1)[1].split("if (g_audio_handle >= 0)", 1)[0]
+    pop_pos = drain_section.find("g_audio_q.pop_front();")
+    mute_pos = drain_section.find("if (g_audio_paused.load")
+    assert 0 < pop_pos < mute_pos, "audio_drain_thread must drain g_audio_q before zeroing grain while paused"

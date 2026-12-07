@@ -41,6 +41,7 @@ std::atomic<float> g_ps5_render_scale{1.33f}; /* Default 1440P standard */
 std::atomic<int> g_ps5_fps_cap{60};        /* 60 = unlocked native (default), 30 = locked 30 FPS */
 std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF (FrameGen 2X removed for Bayo3) */
 std::atomic<int> g_ps5_hud_pos{0};       /* 0=top_right (default), 1=top_center, 2=top_left, 3=bottom_left, 4=bottom_right */
+std::atomic<bool> g_ps5_request_native_pause{false};
 
 namespace {
 
@@ -1017,6 +1018,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
         g_menu_open = !g_menu_open;
         audio_pause(g_menu_open);
         if (g_menu_open) {
+            g_ps5_request_native_pause.store(true, std::memory_order_release);
             render_menu_locked();
         } else if (g_hud_enabled) {
             render_hud_locked();

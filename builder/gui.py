@@ -58,13 +58,17 @@ from builder.ftp_deploy import (
 from builder.game_source import resolve_game_source
 from builder.gamebanana import (
     DEFAULT_GAMEBANANA_GAME_ID,
+    GameBananaCategory,
     GameBananaMod,
     GameBananaModDetail,
+    GameBananaPage,
     IncompatibleModError,
     download_and_stage_mod,
+    fetch_categories,
     fetch_image_bytes,
     fetch_mod_detail,
     fetch_mods,
+    fetch_mods_page,
     stage_unpacked_mod_tree,
 )
 
@@ -133,6 +137,24 @@ QPushButton#SubTab:hover {
 }
 QPushButton#SubTab[active="true"] {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3a1c5e, stop:1 #221038);
+    border: 1px solid #d9a441;
+    color: #f5d380;
+}
+QPushButton#CatTab {
+    background-color: #140d21;
+    color: #a99bbc;
+    border: 1px solid #352152;
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-weight: 700;
+    font-size: 11.5px;
+}
+QPushButton#CatTab:hover {
+    border-color: #9d4edd;
+    color: #f2ecf9;
+}
+QPushButton#CatTab[active="true"] {
+    background-color: #3a1c5e;
     border: 1px solid #d9a441;
     color: #f5d380;
 }
@@ -389,6 +411,10 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "p3_mods_desc": "Browse, preview screenshots, download & install RomFS mods into <data_root>/mods/<mod>/romfs/. ExeFS/DLL/ReShade mods are blocked automatically.",
         "tab_mods_browse": "Explore GameBanana",
         "tab_mods_local": "Local && PS5 Mods",
+        "all_sections": "All",
+        "btn_mods_prev": "◀ Prev",
+        "btn_mods_next": "Next ▶",
+        "page_info_tpl": "Page {page} / {pages} · {total} mods",
         "ph_mod_search": "Search Bayonetta 3 mods on GameBanana...",
         "btn_mod_search": "Search",
         "lbl_mod_sort": "Sort",
@@ -496,6 +522,10 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "p3_mods_desc": "Explora, revisa capturas, descarga e instala mods RomFS en <data_root>/mods/<mod>/romfs/. Se bloquean mods ExeFS/DLL/ReShade.",
         "tab_mods_browse": "Explorar GameBanana",
         "tab_mods_local": "Mods Locales && PS5",
+        "all_sections": "Todos",
+        "btn_mods_prev": "◀ Anterior",
+        "btn_mods_next": "Siguiente ▶",
+        "page_info_tpl": "Página {page} / {pages} · {total} mods",
         "ph_mod_search": "Buscar mods de Bayonetta 3 en GameBanana...",
         "btn_mod_search": "Buscar",
         "lbl_mod_sort": "Ordenar",
@@ -646,6 +676,7 @@ def _build_qt_classes() -> Any:
         QProgressBar,
         QPushButton,
         QScrollArea,
+        QSizePolicy,
         QSpinBox,
         QStackedWidget,
         QVBoxLayout,
@@ -820,6 +851,104 @@ def _build_qt_classes() -> Any:
             if not self._active:
                 self.setStyleSheet("QFrame#NavItem { background: transparent; border: 1px solid transparent; border-radius: 10px; }")
             super().leaveEvent(ev)
+
+        def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+            if ev.button() == Qt.MouseButton.LeftButton:
+                self.clicked.emit()
+            super().mouseReleaseEvent(ev)
+
+    class AspectThumbWidget(QWidget):
+        """Fixed-height image canvas that renders pixmaps with KeepAspectRatio (no distortion/clipping)."""
+
+        def __init__(
+            self,
+            *,
+            height: int = 136,
+            bg_color: str = "#08050e",
+            border_color: str = "transparent",
+            fg_color: str = "#a99bbc",
+            radius: int = 8,
+            parent: QWidget | None = None,
+        ) -> None:
+            super().__init__(parent)
+            self._height = int(height)
+            self._bg = QColor(bg_color)
+            self._border = QColor(border_color) if border_color != "transparent" else None
+            self._fg = QColor(fg_color)
+            self._radius = radius
+            self._pm = QPixmap()
+            self._placeholder = "..."
+            self.setFixedHeight(self._height)
+            self.setMinimumWidth(0)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        def sizeHint(self) -> QSize:  # noqa: N802
+            return QSize(160, self._height)
+
+        def minimumSizeHint(self) -> QSize:  # noqa: N802
+            return QSize(0, self._height)
+
+        def set_pixmap(self, pm: QPixmap) -> None:
+            self._pm = pm
+            self._placeholder = ""
+            self.update()
+
+        def set_placeholder(self, text: str) -> None:
+            self._pm = QPixmap()
+            self._placeholder = text
+            self.update()
+
+        def paintEvent(self, _ev: Any) -> None:  # noqa: N802
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            rect = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+            path = QPainterPath()
+            path.addRoundedRect(rect, self._radius, self._radius)
+            p.fillPath(path, self._bg)
+            if self._border is not None:
+                p.setPen(QPen(self._border, 1.0))
+                p.drawPath(path)
+            if not self._pm.isNull():
+                avail_w = max(8, self.width() - 6)
+                avail_h = max(8, self.height() - 6)
+                scaled = self._pm.scaled(
+                    avail_w,
+                    avail_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                dx = (self.width() - scaled.width()) // 2
+                dy = (self.height() - scaled.height()) // 2
+                p.save()
+                p.setClipPath(path)
+                p.drawPixmap(dx, dy, scaled)
+                p.restore()
+            elif self._placeholder:
+                p.setPen(self._fg)
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder)
+            p.end()
+
+    class ClickableModCard(QFrame):
+        """Mod card that prevents child size hints from expanding grid column width."""
+
+        clicked = pyqtSignal()
+
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self.setObjectName("ModCard")
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setMinimumWidth(0)
+            self.setMinimumHeight(252)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+
+        def minimumSizeHint(self) -> QSize:  # noqa: N802
+            sz = super().minimumSizeHint()
+            return QSize(0, max(252, sz.height()))
+
+        def sizeHint(self) -> QSize:  # noqa: N802
+            sz = super().sizeHint()
+            return QSize(220, max(252, sz.height()))
 
         def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
             if ev.button() == Qt.MouseButton.LeftButton:
@@ -1067,10 +1196,20 @@ def _build_qt_classes() -> Any:
             self._worker: TaskWorker | None = None
             self._mod_thumb_workers: list[TaskWorker] = []
             self._mods_catalog: list[GameBananaMod] = []
+            self._mods_categories: list[GameBananaCategory] = []
+            self._active_category_id: int = 0
+            self._active_model_name: str = "Mod"
+            self._mods_page: int = 1
+            self._mods_per_page: int = 30
+            self._mods_total_count: int = 0
+            self._mods_is_complete: bool = True
+            self._mods_render_gen: int = 0
             self._selected_mod_id: int = 0
+            self._selected_mod_key: tuple[str, int] = ("Mod", 0)
             self._selected_mod_detail: GameBananaModDetail | None = None
-            self._mod_cards: dict[int, QFrame] = {}
-            self._mod_thumb_labels: dict[int, QLabel] = {}
+            self._mod_cards: dict[tuple[str, int], QFrame] = {}
+            self._mod_thumb_labels: dict[tuple[str, int], Any] = {}
+            self._cat_buttons: dict[tuple[str, int], QPushButton] = {}
             self._nav_buttons: list[SidebarNavItem] = []
             self._mods_loaded_once = False
 
@@ -1200,7 +1339,7 @@ def _build_qt_classes() -> Any:
             self.log_box = QPlainTextEdit()
             self.log_box.setObjectName("LogBox")
             self.log_box.setReadOnly(True)
-            self.log_box.setFixedHeight(118)
+            self.log_box.setFixedHeight(104)
             r_lay.addWidget(self.log_box)
 
             act_row = QHBoxLayout()
@@ -1487,40 +1626,73 @@ def _build_qt_classes() -> Any:
             bar = QHBoxLayout()
             bar.setSpacing(8)
             self.mod_search_edit = QLineEdit()
-            self.mod_search_edit.returnPressed.connect(self._on_search_mods)
+            self.mod_search_edit.returnPressed.connect(lambda: self._on_search_mods(reset_page=True))
             self.mod_sort_combo = QComboBox()
-            self.mod_sort_combo.addItem("Default", "default")
-            self.mod_sort_combo.addItem("Newest", "new")
+            self.mod_sort_combo.addItem("Default / Newest", "default")
+            self.mod_sort_combo.addItem("Most Downloaded", "most_downloaded")
+            self.mod_sort_combo.addItem("Most Liked", "most_liked")
             self.mod_sort_combo.addItem("Updated", "updated")
+            self.mod_sort_combo.currentIndexChanged.connect(lambda _idx: self._on_search_mods(reset_page=True) if self._mods_loaded_once else None)
             self.btn_mod_search = QPushButton()
             self.btn_mod_search.setObjectName("PrimaryBtn")
-            self.btn_mod_search.clicked.connect(self._on_search_mods)
+            self.btn_mod_search.clicked.connect(lambda: self._on_search_mods(reset_page=True))
             bar.addWidget(self.mod_search_edit, 1)
             bar.addWidget(self.mod_sort_combo)
             bar.addWidget(self.btn_mod_search)
             b_lay.addLayout(bar)
 
+            # GameBanana Sections filter bar (populated dynamically + All)
+            self.cat_bar_host = QWidget()
+            self.cat_bar_layout = QHBoxLayout(self.cat_bar_host)
+            self.cat_bar_layout.setContentsMargins(0, 0, 0, 0)
+            self.cat_bar_layout.setSpacing(6)
+            b_lay.addWidget(self.cat_bar_host)
+
             split = QHBoxLayout()
             split.setSpacing(12)
 
-            grid_scroll = QScrollArea()
-            grid_scroll.setWidgetResizable(True)
-            grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            grid_scroll.viewport().setStyleSheet("background: transparent;")
+            left_col = QVBoxLayout()
+            left_col.setSpacing(6)
+            self.mods_grid_scroll = QScrollArea()
+            self.mods_grid_scroll.setWidgetResizable(True)
+            self.mods_grid_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.mods_grid_scroll.viewport().setStyleSheet("background: transparent;")
             self.mods_grid_host = QWidget()
             self.mods_grid_host.setObjectName("ModsGridHost")
+            self.mods_grid_host.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             self.mods_grid_layout = QGridLayout(self.mods_grid_host)
+            self.mods_grid_layout.setSizeConstraint(self.mods_grid_layout.SizeConstraint.SetMinimumSize)
             self.mods_grid_layout.setContentsMargins(2, 2, 6, 2)
             self.mods_grid_layout.setSpacing(8)
             self.mods_grid_layout.setColumnStretch(0, 1)
             self.mods_grid_layout.setColumnStretch(1, 1)
-            grid_scroll.setWidget(self.mods_grid_host)
-            split.addWidget(grid_scroll, 3)
+            self.mods_grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+            self.mods_grid_scroll.setWidget(self.mods_grid_host)
+            left_col.addWidget(self.mods_grid_scroll, 1)
+
+            page_bar = QHBoxLayout()
+            page_bar.setSpacing(8)
+            self.btn_mods_prev = QPushButton()
+            self.btn_mods_prev.setEnabled(False)
+            self.btn_mods_prev.clicked.connect(lambda: self._go_mods_page(-1))
+            self.lbl_mods_page_info = QLabel("")
+            self.lbl_mods_page_info.setObjectName("CardHint")
+            self.lbl_mods_page_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.btn_mods_next = QPushButton()
+            self.btn_mods_next.setEnabled(False)
+            self.btn_mods_next.clicked.connect(lambda: self._go_mods_page(1))
+            page_bar.addWidget(self.btn_mods_prev)
+            page_bar.addStretch(1)
+            page_bar.addWidget(self.lbl_mods_page_info)
+            page_bar.addStretch(1)
+            page_bar.addWidget(self.btn_mods_next)
+            left_col.addLayout(page_bar)
+            split.addLayout(left_col, 3)
 
             detail_card = QFrame()
             detail_card.setObjectName("Card")
             detail_card.setMinimumWidth(265)
-            detail_card.setMaximumWidth(350)
+            detail_card.setMaximumWidth(355)
             d_lay = QVBoxLayout(detail_card)
             d_lay.setContentsMargins(12, 10, 12, 10)
             d_lay.setSpacing(7)
@@ -1532,12 +1704,14 @@ def _build_qt_classes() -> Any:
             self.lbl_mod_meta.setObjectName("CardHint")
             self.lbl_mod_meta.setWordWrap(True)
 
-            self.lbl_mod_preview = QLabel()
-            self.lbl_mod_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.lbl_mod_preview.setFixedHeight(145)
-            self.lbl_mod_preview.setStyleSheet(
-                "background: #08050e; border: 1px solid #442a69; border-radius: 8px;"
+            self.lbl_mod_preview = AspectThumbWidget(
+                height=118,
+                bg_color="#08050e",
+                border_color="#442a69",
+                fg_color="#a99bbc",
+                radius=8,
             )
+            self.lbl_mod_preview.set_placeholder("")
 
             self.btn_mod_gallery = QPushButton()
             self.btn_mod_gallery.setEnabled(False)
@@ -1546,7 +1720,7 @@ def _build_qt_classes() -> Any:
             self.txt_mod_desc = QPlainTextEdit()
             self.txt_mod_desc.setObjectName("TreeBox")
             self.txt_mod_desc.setReadOnly(True)
-            self.txt_mod_desc.setMinimumHeight(88)
+            self.txt_mod_desc.setMinimumHeight(48)
 
             self.mod_files_combo = QComboBox()
             dl_row = QHBoxLayout()
@@ -1788,6 +1962,10 @@ def _build_qt_classes() -> Any:
             self.btn_sub_local.setText(t["tab_mods_local"])
             self.mod_search_edit.setPlaceholderText(t["ph_mod_search"])
             self.btn_mod_search.setText(t["btn_mod_search"])
+            self.btn_mods_prev.setText(t["btn_mods_prev"])
+            self.btn_mods_next.setText(t["btn_mods_next"])
+            self._rebuild_cat_bar()
+            self._update_mods_page_bar()
             self.btn_mod_gallery.setText(t["btn_mod_gallery"])
             self.btn_mod_stage.setText(t["btn_mod_stage"])
             self.btn_mod_ftp.setText(t["btn_mod_ftp"])
@@ -1966,10 +2144,13 @@ def _build_qt_classes() -> Any:
                 b.setEnabled(not busy)
             self.stack.setEnabled(not busy)
             if busy:
+                self.btn_mods_prev.setEnabled(False)
+                self.btn_mods_next.setEnabled(False)
                 self.progress_bar.setValue(0)
                 self.progress_bar.setFormat(f"%p% · {label}" if label else "%p%")
                 self.progress_bar.show()
             else:
+                self._update_mods_page_bar()
                 self.progress_bar.hide()
 
         def _on_progress(self, pct: int, msg: str) -> None:
@@ -2061,25 +2242,99 @@ def _build_qt_classes() -> Any:
                 self._log(f"[err] {exc}")
                 QMessageBox.warning(self, TITLE_ID, str(exc))
 
-        def _on_search_mods(self) -> None:
+        def _select_mods_category(self, category_id: int, model_name: str = "Mod") -> None:
+            if self._is_busy():
+                return
+            self._active_category_id = int(category_id)
+            self._active_model_name = model_name or "Mod"
+            self._mods_page = 1
+            self._rebuild_cat_bar()
+            self._on_search_mods(reset_page=True)
+
+        def _rebuild_cat_bar(self) -> None:
+            if not hasattr(self, "cat_bar_layout"):
+                return
+            while self.cat_bar_layout.count():
+                item = self.cat_bar_layout.takeAt(0)
+                w = item.widget() if item is not None else None
+                if w is not None:
+                    w.deleteLater()
+            self._cat_buttons.clear()
+            t = UI_STRINGS[self._lang]
+            entries: list[tuple[str, int, str]] = []
+            total_all = sum(c.item_count for c in self._mods_categories)
+            all_lbl = f"{t['all_sections']} ({total_all})" if total_all > 0 else t["all_sections"]
+            entries.append(("Mod", 0, all_lbl))
+            for cat in self._mods_categories:
+                entries.append((cat.model_name, cat.category_id, f"{cat.name} ({cat.item_count})"))
+
+            for model_name, cid, label in entries:
+                btn = QPushButton(label)
+                btn.setObjectName("CatTab")
+                active = (cid == self._active_category_id and model_name == self._active_model_name) or (
+                    cid == 0 and self._active_category_id == 0
+                )
+                btn.setProperty("active", "true" if active else "false")
+                btn.clicked.connect(lambda _c=False, c_id=cid, mn=model_name: self._select_mods_category(c_id, mn))
+                self.cat_bar_layout.addWidget(btn)
+                self._cat_buttons[(model_name, cid)] = btn
+            self.cat_bar_layout.addStretch(1)
+
+        def _update_mods_page_bar(self) -> None:
+            if not hasattr(self, "lbl_mods_page_info"):
+                return
+            t = UI_STRINGS[self._lang]
+            total = max(self._mods_total_count, len(self._mods_catalog))
+            per_p = max(1, self._mods_per_page)
+            total_pages = max(1, (total + per_p - 1) // per_p)
+            cur_page = min(max(1, self._mods_page), total_pages)
+            self.lbl_mods_page_info.setText(t["page_info_tpl"].format(page=cur_page, pages=total_pages, total=total))
+            self.btn_mods_prev.setEnabled(cur_page > 1 and not self._is_busy())
+            has_next = (not self._mods_is_complete) or (cur_page < total_pages)
+            self.btn_mods_next.setEnabled(has_next and total > 0 and not self._is_busy())
+
+        def _go_mods_page(self, delta: int) -> None:
+            if self._is_busy():
+                return
+            nxt = max(1, self._mods_page + delta)
+            if nxt == self._mods_page:
+                return
+            self._mods_page = nxt
+            self._on_search_mods(reset_page=False)
+
+        def _on_search_mods(self, reset_page: bool = True) -> None:
             if self._is_busy():
                 return
             self._mods_loaded_once = True
+            if reset_page:
+                self._mods_page = 1
             query = self.mod_search_edit.text().strip()
             sort = str(self.mod_sort_combo.currentData() or "default")
+            cat_id = self._active_category_id
+            model_name = self._active_model_name
+            cur_page = self._mods_page
+            need_cats = not self._mods_categories
             self._set_busy(True, label="GameBanana...")
 
-            def _do_search(emit: Callable[[int, str], None]) -> list[GameBananaMod]:
-                emit(30, f"[mods] Querying GameBanana (ID {DEFAULT_GAMEBANANA_GAME_ID})...")
-                mods = fetch_mods(
+            def _do_search(emit: Callable[[int, str], None]) -> tuple[GameBananaPage, list[GameBananaCategory] | None]:
+                emit(20, f"[mods] Querying GameBanana (ID {DEFAULT_GAMEBANANA_GAME_ID}, page {cur_page})...")
+                cats: list[GameBananaCategory] | None = None
+                if need_cats:
+                    try:
+                        cats = fetch_categories(DEFAULT_GAMEBANANA_GAME_ID)
+                    except Exception:
+                        cats = None
+                page_res = fetch_mods_page(
                     DEFAULT_GAMEBANANA_GAME_ID,
                     search=query,
                     sort=sort,
-                    page=1,
-                    per_page=24,
+                    page=cur_page,
+                    per_page=30,
+                    category_id=cat_id,
+                    model_name=model_name,
                 )
-                emit(100, f"[mods] Loaded {len(mods)} mod(s).")
-                return mods
+                emit(100, f"[mods] Loaded {len(page_res.mods)} mod(s) (total {page_res.total_count}).")
+                return page_res, cats
 
             self._worker = TaskWorker(_do_search)
             self._worker.progress.connect(self._on_progress)
@@ -2087,13 +2342,37 @@ def _build_qt_classes() -> Any:
             self._worker.failed.connect(self._on_task_failed)
             self._worker.start()
 
-        def _on_mods_loaded(self, mods: list[GameBananaMod]) -> None:
+        def _on_mods_loaded(self, payload: Any) -> None:
             self._set_busy(False)
-            self._mods_catalog = list(mods)
-            self.lbl_mods_count.setText(f"{len(mods)} mod(s)")
+            if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], GameBananaPage):
+                page_res, cats = payload
+                if cats is not None:
+                    self._mods_categories = list(cats)
+                    self._rebuild_cat_bar()
+                mods = list(page_res.mods)
+                self._mods_page = page_res.page
+                self._mods_per_page = page_res.per_page
+                self._mods_total_count = page_res.total_count
+                self._mods_is_complete = page_res.is_complete
+            elif isinstance(payload, GameBananaPage):
+                mods = list(payload.mods)
+                self._mods_page = payload.page
+                self._mods_per_page = payload.per_page
+                self._mods_total_count = payload.total_count
+                self._mods_is_complete = payload.is_complete
+            else:
+                mods = list(payload)
+                self._mods_total_count = max(self._mods_total_count, len(mods))
+            self._mods_catalog = mods
+            self.lbl_mods_count.setText(f"{self._mods_total_count or len(mods)} mod(s)")
+            self._update_mods_page_bar()
+            if hasattr(self, "mods_grid_scroll"):
+                self.mods_grid_scroll.verticalScrollBar().setValue(0)
             self._populate_mods_grid(self._mods_catalog)
 
         def _populate_mods_grid(self, mods: list[GameBananaMod]) -> None:
+            self._mods_render_gen += 1
+            cur_gen = self._mods_render_gen
             while self.mods_grid_layout.count():
                 item = self.mods_grid_layout.takeAt(0)
                 w = item.widget() if item is not None else None
@@ -2104,79 +2383,82 @@ def _build_qt_classes() -> Any:
             self._mod_thumb_workers.clear()
 
             for idx, mod in enumerate(mods):
-                card = QFrame()
-                card.setObjectName("ModCard")
-                card.setProperty("selected", "true" if mod.mod_id == self._selected_mod_id else "false")
-                card.setCursor(Qt.CursorShape.PointingHandCursor)
+                mod_key = (getattr(mod, "model_name", "Mod") or "Mod", mod.mod_id)
+                card = ClickableModCard()
+                card.setProperty("selected", "true" if mod_key == self._selected_mod_key else "false")
+                card.clicked.connect(lambda k=mod_key: self._select_mod(k[1], k[0]))
                 clay = QVBoxLayout(card)
                 clay.setContentsMargins(10, 10, 10, 10)
                 clay.setSpacing(6)
 
-                thumb = QLabel("...")
-                thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                thumb.setFixedHeight(112)
-                thumb.setStyleSheet("background: #08050e; border-radius: 8px; color: #a99bbc;")
+                thumb = AspectThumbWidget(
+                    height=136,
+                    bg_color="#08050e",
+                    fg_color="#a99bbc",
+                    radius=8,
+                )
                 clay.addWidget(thumb)
 
                 title_lbl = QLabel(mod.name)
                 title_lbl.setObjectName("FieldLabel")
                 title_lbl.setWordWrap(True)
+                title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 stat_str = f"{mod.downloads:,} DL" if mod.downloads > 0 else f"{mod.views:,} views"
-                meta_lbl = QLabel(f"{mod.submitter or 'Author'} · {stat_str} · {mod.likes} ★")
+                cat_prefix = f"[{mod.category}] · " if mod.category else ""
+                meta_lbl = QLabel(f"{cat_prefix}{mod.submitter or 'Author'} · {stat_str} · {mod.likes} ★")
                 meta_lbl.setObjectName("CardHint")
+                meta_lbl.setWordWrap(True)
+                meta_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 btn_pick = QPushButton("Preview" if self._lang == "en" else "Ver")
-                btn_pick.clicked.connect(lambda _checked=False, mid=mod.mod_id: self._select_mod(mid))
+                btn_pick.clicked.connect(lambda _checked=False, k=mod_key: self._select_mod(k[1], k[0]))
                 clay.addWidget(title_lbl)
                 clay.addWidget(meta_lbl)
                 clay.addWidget(btn_pick)
 
                 row, col = divmod(idx, 2)
                 self.mods_grid_layout.addWidget(card, row, col)
-                self._mod_cards[mod.mod_id] = card
-                self._mod_thumb_labels[mod.mod_id] = thumb
+                self._mod_cards[mod_key] = card
+                self._mod_thumb_labels[mod_key] = thumb
 
                 if mod.thumb_url:
-                    self._start_thumb_load(mod.mod_id, mod.thumb_url)
+                    self._start_thumb_load(mod_key, mod.thumb_url, cur_gen)
 
-        def _start_thumb_load(self, mod_id: int, url: str) -> None:
-            def _load(_emit: Callable[[int, str], None]) -> tuple[int, bytes]:
-                return mod_id, fetch_image_bytes(url)
+        def _start_thumb_load(self, mod_key: tuple[str, int], url: str, gen: int) -> None:
+            def _load(_emit: Callable[[int, str], None]) -> tuple[int, tuple[str, int], bytes]:
+                return gen, mod_key, fetch_image_bytes(url)
 
             w = TaskWorker(_load)
             w.finished_ok.connect(self._on_thumb_loaded)
             w.start()
             self._mod_thumb_workers.append(w)
 
-        def _on_thumb_loaded(self, payload: tuple[int, bytes]) -> None:
-            mod_id, raw = payload
-            lbl = self._mod_thumb_labels.get(mod_id)
+        def _on_thumb_loaded(self, payload: tuple[int, tuple[str, int], bytes]) -> None:
+            gen, mod_key, raw = payload
+            if gen != self._mods_render_gen:
+                return
+            lbl = self._mod_thumb_labels.get(mod_key)
             if lbl is None:
                 return
             px = QPixmap()
             if px.loadFromData(raw):
-                lbl.setPixmap(
-                    px.scaled(
-                        max(180, lbl.width() or 210),
-                        110,
-                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+                lbl.set_pixmap(px)
 
-        def _select_mod(self, mod_id: int) -> None:
+        def _select_mod(self, mod_id: int, model_name: str = "Mod") -> None:
             if self._is_busy():
                 return
+            mod_key = (model_name or "Mod", mod_id)
             self._selected_mod_id = mod_id
-            for mid, card in self._mod_cards.items():
-                card.setProperty("selected", "true" if mid == mod_id else "false")
+            self._selected_mod_key = mod_key
+            for mkey, card in self._mod_cards.items():
+                card.setProperty("selected", "true" if mkey == mod_key else "false")
                 card.style().unpolish(card)
                 card.style().polish(card)
 
             self._set_busy(True, label="Mod details...")
 
             def _load_detail(emit: Callable[[int, str], None]) -> tuple[GameBananaModDetail, bytes]:
-                emit(40, f"[mods] Loading mod #{mod_id}...")
-                detail = fetch_mod_detail(mod_id)
+                emit(40, f"[mods] Loading {model_name} #{mod_id}...")
+                detail = fetch_mod_detail(mod_id, model_name=model_name)
                 hero = b""
                 if detail.preview_urls:
                     try:
@@ -2197,21 +2479,18 @@ def _build_qt_classes() -> Any:
             self._selected_mod_detail = detail
             mod = detail.mod
             self.lbl_mod_title.setText(mod.name)
+            stat_str = f"{mod.downloads:,} DL" if mod.downloads > 0 else f"{mod.views:,} views"
             self.lbl_mod_meta.setText(
-                f"{mod.category or 'Mod'} · {mod.submitter} · {mod.downloads:,} DL · {len(detail.preview_urls)} img"
+                f"{mod.category or mod.model_name} · {mod.submitter} · {stat_str} · {len(detail.preview_urls)} img"
             )
             if hero:
                 px = QPixmap()
                 if px.loadFromData(hero):
-                    self.lbl_mod_preview.setPixmap(
-                        px.scaled(
-                            self.lbl_mod_preview.size(),
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                    )
+                    self.lbl_mod_preview.set_pixmap(px)
+                else:
+                    self.lbl_mod_preview.set_placeholder("No preview image")
             else:
-                self.lbl_mod_preview.setText("No preview image")
+                self.lbl_mod_preview.set_placeholder("No preview image")
             self.txt_mod_desc.setPlainText(detail.description_text or "(No description)")
             self.mod_files_combo.clear()
             for gf in detail.files:

@@ -1,6 +1,6 @@
 # bayo3-ps5-recomp — GameBanana API v11 mod browser, archive validator & RomFS stager.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Browse, preview, download, validate, and stage GameBanana RomFS mods (ID 16474 by default)."""
+"""Browse, preview, download, validate, and stage GameBanana RomFS mods (ID 17404 by default)."""
 
 from __future__ import annotations
 
@@ -24,20 +24,36 @@ from builder import APP_NAME, GAMEBANANA_GAME_ID, __version__
 
 GB_API_ROOT = "https://gamebanana.com/apiv11"
 DEFAULT_GAMEBANANA_GAME_ID = GAMEBANANA_GAME_ID or 17404
-USER_AGENT = f"{APP_NAME}/{__version__}"
+USER_AGENT = f"Mozilla/5.0 (X11; Linux x86_64) {APP_NAME}/{__version__}"
 
 SORT_OPTIONS: tuple[str, ...] = (
     "default",
     "new",
     "updated",
+    "most_downloaded",
+    "most_liked",
 )
 _SORT_ALIASES: dict[str, str] = {
     "default": "default",
     "new": "new",
     "updated": "updated",
+    "most_downloaded": "default",
+    "most_liked": "default",
     "generic_mostdownloaded": "default",
     "generic_mostliked": "default",
     "generic_newest": "new",
+    "generic_latestupdated": "updated",
+}
+_INDEX_SORT_MAP: dict[str, str] = {
+    "default": "Generic_Newest",
+    "new": "Generic_Newest",
+    "generic_newest": "Generic_Newest",
+    "updated": "Generic_LatestUpdated",
+    "generic_latestupdated": "Generic_LatestUpdated",
+    "most_downloaded": "Generic_MostDownloaded",
+    "generic_mostdownloaded": "Generic_MostDownloaded",
+    "most_liked": "Generic_MostLiked",
+    "generic_mostliked": "Generic_MostLiked",
 }
 
 FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
@@ -113,6 +129,24 @@ class GameBananaMod:
     thumb_url: str = ""
     profile_url: str = ""
     date_updated: int = 0
+    model_name: str = "Mod"
+
+
+@dataclass
+class GameBananaCategory:
+    category_id: int
+    name: str
+    item_count: int = 0
+    model_name: str = "Mod"
+
+
+@dataclass
+class GameBananaPage:
+    mods: list[GameBananaMod] = field(default_factory=list)
+    total_count: int = 0
+    page: int = 1
+    per_page: int = 30
+    is_complete: bool = True
 
 
 @dataclass
@@ -134,17 +168,20 @@ class GameBananaModDetail:
     files: list[GameBananaFile] = field(default_factory=list)
 
 
-def _http_get_bytes(url: str, *, timeout: float = 20.0) -> bytes:
+def _http_get_bytes(url: str, *, timeout: float = 20.0, headers: dict[str, str] | None = None) -> bytes:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {url!r}")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return resp.read()
 
 
 def _http_get_json(url: str, *, timeout: float = 20.0) -> Any:
-    raw = _http_get_bytes(url, timeout=timeout)
+    raw = _http_get_bytes(url, timeout=timeout, headers={"Accept": "application/json"})
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
@@ -197,6 +234,8 @@ def _parse_mod_record(record: dict[str, Any]) -> GameBananaMod:
     sub_name = str(sub.get("_sName", "")) if isinstance(sub, dict) else ""
     cat = record.get("_aRootCategory") or record.get("_aCategory")
     cat_name = str(cat.get("_sName", "")) if isinstance(cat, dict) else ""
+    model_raw = str(record.get("_sModelName") or "Mod").strip()
+    model_name = "Sound" if model_raw.lower() == "sound" else "Mod"
     return GameBananaMod(
         mod_id=int(record.get("_idRow", 0) or 0),
         name=str(record.get("_sName", "Untitled Mod")),
@@ -208,6 +247,168 @@ def _parse_mod_record(record: dict[str, Any]) -> GameBananaMod:
         thumb_url=_extract_thumb_url(record),
         profile_url=str(record.get("_sProfileUrl", "")),
         date_updated=int(record.get("_tsDateUpdated", record.get("_tsDateModified", 0)) or 0),
+        model_name=model_name,
+    )
+
+
+def fetch_categories(game_id: int = DEFAULT_GAMEBANANA_GAME_ID) -> list[GameBananaCategory]:
+    """Fetch non-empty GameBanana mod categories plus Sounds section for *game_id*."""
+    gid = int(game_id or 0)
+    if gid <= 0:
+        raise ValueError("GameBanana Game ID is not configured.")
+    url = f"{GB_API_ROOT}/Mod/Categories?{urllib.parse.urlencode({'_idGameRow': str(gid), '_sSort': 'a_to_z', '_bShowEmpty': 'false'})}"
+    payload = _http_get_json(url)
+    cats: list[GameBananaCategory] = []
+    if isinstance(payload, list):
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            cid = int(item.get("_idRow", 0) or 0)
+            name = str(item.get("_sName", "")).strip()
+            count = int(item.get("_nItemCount", 0) or 0)
+            if cid > 0 and name and count > 0:
+                cats.append(GameBananaCategory(category_id=cid, name=name, item_count=count, model_name="Mod"))
+    cats.sort(key=lambda c: (-c.item_count, c.name.lower()))
+
+    try:
+        s_url = f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode({'_nPage': '1', '_sSort': 'default', '_csvModelInclusions': 'Sound'})}"
+        s_payload = _http_get_json(s_url)
+        s_meta = s_payload.get("_aMetadata") if isinstance(s_payload, dict) else None
+        s_count = int(s_meta.get("_nRecordCount", 0) or 0) if isinstance(s_meta, dict) else 0
+        if s_count > 0:
+            cats.append(GameBananaCategory(category_id=-1, name="Sounds", item_count=s_count, model_name="Sound"))
+    except Exception:
+        pass
+    return cats
+
+
+def fetch_mods_page(
+    game_id: int = DEFAULT_GAMEBANANA_GAME_ID,
+    *,
+    search: str = "",
+    sort: str = "default",
+    page: int = 1,
+    per_page: int = 30,
+    category_id: int = 0,
+    model_name: str = "Mod",
+) -> GameBananaPage:
+    """Fetch a paginated catalog slice from GameBanana v11 (Subfeed, Mod/Index, or Search)."""
+    gid = int(game_id or 0)
+    if gid <= 0:
+        raise ValueError("GameBanana Game ID is not configured.")
+    ui_page = max(1, int(page))
+    norm_per_page = max(1, min(50, int(per_page)))
+    sort_key = (sort or "").strip().lower()
+    sub_sort = _SORT_ALIASES.get(sort_key, "default")
+    idx_sort = _INDEX_SORT_MAP.get(sort_key, "Generic_Newest")
+    clean_query = (search or "").strip()
+    is_sound = str(model_name or "").strip().lower() == "sound" or int(category_id) == -1
+
+    def _collect(records: Any, seen: set[tuple[str, int]], out: list[GameBananaMod]) -> None:
+        if not isinstance(records, list):
+            return
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            mod = _parse_mod_record(rec)
+            key = (mod.model_name, mod.mod_id)
+            if mod.mod_id > 0 and key not in seen:
+                seen.add(key)
+                out.append(mod)
+
+    mods: list[GameBananaMod] = []
+    seen: set[tuple[str, int]] = set()
+    total_count = 0
+    is_complete = True
+
+    if clean_query:
+        q_model = "Sound" if is_sound else "Mod"
+        params = {
+            "_sModelName": q_model,
+            "_idGameRow": str(gid),
+            "_sOrder": "best_match",
+            "_nPage": str(ui_page),
+            "_sSearchString": clean_query,
+        }
+        payload = _http_get_json(f"{GB_API_ROOT}/Util/Search/Results?{urllib.parse.urlencode(params)}")
+        _collect(payload.get("_aRecords") if isinstance(payload, dict) else [], seen, mods)
+        meta = payload.get("_aMetadata") if isinstance(payload, dict) else None
+        if isinstance(meta, dict):
+            total_count = int(meta.get("_nRecordCount", len(mods)) or len(mods))
+            is_complete = bool(meta.get("_bIsComplete", True))
+        else:
+            total_count = len(mods)
+        norm_per_page = max(len(mods), 15)
+    elif int(category_id) > 0 and not is_sound:
+        params = {
+            "_nPerpage": str(norm_per_page),
+            "_nPage": str(ui_page),
+            "_aFilters[Generic_Category]": str(int(category_id)),
+            "_sSort": idx_sort,
+        }
+        payload = _http_get_json(f"{GB_API_ROOT}/Mod/Index?{urllib.parse.urlencode(params)}")
+        _collect(payload.get("_aRecords") if isinstance(payload, dict) else [], seen, mods)
+        meta = payload.get("_aMetadata") if isinstance(payload, dict) else None
+        if isinstance(meta, dict):
+            total_count = int(meta.get("_nRecordCount", len(mods)) or len(mods))
+            is_complete = bool(meta.get("_bIsComplete", True))
+        else:
+            total_count = len(mods)
+    elif is_sound:
+        params = {
+            "_nPage": str(ui_page),
+            "_sSort": sub_sort,
+            "_csvModelInclusions": "Sound",
+        }
+        payload = _http_get_json(f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode(params)}")
+        _collect(payload.get("_aRecords") if isinstance(payload, dict) else [], seen, mods)
+        for m in mods:
+            m.model_name = "Sound"
+        meta = payload.get("_aMetadata") if isinstance(payload, dict) else None
+        if isinstance(meta, dict):
+            total_count = int(meta.get("_nRecordCount", len(mods)) or len(mods))
+            is_complete = bool(meta.get("_bIsComplete", True))
+        else:
+            total_count = len(mods)
+        norm_per_page = 15
+    else:
+        sub_p1 = (ui_page - 1) * 2 + 1
+        params1 = {
+            "_nPage": str(sub_p1),
+            "_sSort": sub_sort,
+            "_csvModelInclusions": "Mod,Sound",
+        }
+        p1 = _http_get_json(f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode(params1)}")
+        _collect(p1.get("_aRecords") if isinstance(p1, dict) else [], seen, mods)
+        meta1 = p1.get("_aMetadata") if isinstance(p1, dict) else None
+        if isinstance(meta1, dict):
+            total_count = int(meta1.get("_nRecordCount", len(mods)) or len(mods))
+            is_complete = bool(meta1.get("_bIsComplete", True))
+        else:
+            total_count = len(mods)
+            is_complete = True
+
+        if not is_complete and len(mods) < norm_per_page:
+            params2 = {
+                "_nPage": str(sub_p1 + 1),
+                "_sSort": sub_sort,
+                "_csvModelInclusions": "Mod,Sound",
+            }
+            p2 = _http_get_json(f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode(params2)}")
+            _collect(p2.get("_aRecords") if isinstance(p2, dict) else [], seen, mods)
+            meta2 = p2.get("_aMetadata") if isinstance(p2, dict) else None
+            if isinstance(meta2, dict):
+                total_count = int(meta2.get("_nRecordCount", total_count) or total_count)
+                is_complete = bool(meta2.get("_bIsComplete", True))
+            else:
+                is_complete = True
+
+    return GameBananaPage(
+        mods=mods,
+        total_count=max(total_count, len(mods)),
+        page=ui_page,
+        per_page=norm_per_page,
+        is_complete=is_complete,
     )
 
 
@@ -217,54 +418,34 @@ def fetch_mods(
     search: str = "",
     sort: str = "default",
     page: int = 1,
-    per_page: int = 24,
+    per_page: int = 30,
+    category_id: int = 0,
+    model_name: str = "Mod",
 ) -> list[GameBananaMod]:
-    """Query GameBanana API v11 Subfeed or Search for *game_id* mods."""
-    del per_page
-    gid = int(game_id or 0)
-    if gid <= 0:
-        raise ValueError("GameBanana Game ID is not configured.")
-    norm_sort = _SORT_ALIASES.get((sort or "").strip().lower(), "default")
-    clean_query = (search or "").strip()
-    if clean_query:
-        params: dict[str, str] = {
-            "_sModelName": "Mod",
-            "_idGameRow": str(gid),
-            "_sOrder": "best_match",
-            "_nPage": str(max(1, int(page))),
-            "_sSearchString": clean_query,
-        }
-        url = f"{GB_API_ROOT}/Util/Search/Results?{urllib.parse.urlencode(params)}"
-    else:
-        params = {
-            "_nPage": str(max(1, int(page))),
-            "_sSort": norm_sort,
-            "_csvModelInclusions": "Mod",
-        }
-        url = f"{GB_API_ROOT}/Game/{gid}/Subfeed?{urllib.parse.urlencode(params)}"
-
-    payload = _http_get_json(url)
-    records = payload.get("_aRecords", []) if isinstance(payload, dict) else []
-    mods: list[GameBananaMod] = []
-    for rec in records:
-        if not isinstance(rec, dict):
-            continue
-        mod = _parse_mod_record(rec)
-        if mod.mod_id > 0:
-            mods.append(mod)
-    return mods
+    """Query GameBanana API v11 Subfeed, Category Index, or Search for *game_id* mods."""
+    return fetch_mods_page(
+        game_id,
+        search=search,
+        sort=sort,
+        page=page,
+        per_page=per_page,
+        category_id=category_id,
+        model_name=model_name,
+    ).mods
 
 
-def fetch_mod_detail(mod_id: int) -> GameBananaModDetail:
+def fetch_mod_detail(mod_id: int, *, model_name: str = "Mod") -> GameBananaModDetail:
     """Fetch full description, screenshot gallery URLs, and files for *mod_id*."""
-    url = f"{GB_API_ROOT}/Mod/{int(mod_id)}/ProfilePage"
+    model = "Sound" if str(model_name or "").strip().lower() == "sound" else "Mod"
+    url = f"{GB_API_ROOT}/{model}/{int(mod_id)}/ProfilePage"
     data = _http_get_json(url)
     if not isinstance(data, dict):
-        raise ValueError(f"Unexpected GameBanana response for mod {mod_id}")
+        raise ValueError(f"Unexpected GameBanana response for {model} {mod_id}")
 
     mod = _parse_mod_record(data)
     if mod.mod_id <= 0:
         mod.mod_id = int(mod_id)
+    mod.model_name = model
 
     desc_html = str(data.get("_sText", "") or data.get("_sDescription", ""))
     previews = _extract_preview_images(data.get("_aPreviewMedia"))

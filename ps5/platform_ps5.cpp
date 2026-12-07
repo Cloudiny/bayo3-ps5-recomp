@@ -221,6 +221,7 @@ extern std::atomic<bool> g_ps5_swap_confirm;
 extern std::atomic<float> g_ps5_render_scale;
 extern std::atomic<int> g_ps5_fps_cap;
 extern std::atomic<int> g_ps5_framegen_mode;
+extern std::atomic<bool> g_ps5_request_native_pause;
 bool ps5_hud_process_pad(uint32_t buttons);
 
 namespace {
@@ -352,40 +353,41 @@ void *audio_drain_thread(void * /*arg*/) {
 
     while (g_audio_running.load(std::memory_order_acquire)) {
         completed.clear();
+        /* ALWAYS drain g_audio_q at 48 kHz and signal done_cb even while muted so cutscene
+         * video/audio timelines never stall or drift apart when the PS5 menu is toggled. */
+        const int vol = g_ps5_audio_volume_pct.load(std::memory_order_relaxed);
+        uint32_t filled = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_audio_mtx);
+            while (filled < kAudioGrainFrames && !g_audio_q.empty()) {
+                Ps5AudioPacket &pkt = g_audio_q.front();
+                uint32_t pkt_frames = static_cast<uint32_t>(pkt.pcm.size() / 2u);
+                uint32_t rem = (pkt.frame_off < pkt_frames) ? (pkt_frames - pkt.frame_off) : 0u;
+                uint32_t take = std::min(kAudioGrainFrames - filled, rem);
+                for (uint32_t i = 0; i < take; ++i) {
+                    int32_t l = pkt.pcm[(pkt.frame_off + i) * 2u + 0u];
+                    int32_t r = pkt.pcm[(pkt.frame_off + i) * 2u + 1u];
+                    if (vol != 100) {
+                        l = (l * vol) / 100;
+                        r = (r * vol) / 100;
+                    }
+                    grain[(filled + i) * 2u + 0u] = static_cast<int16_t>(l);
+                    grain[(filled + i) * 2u + 1u] = static_cast<int16_t>(r);
+                }
+                pkt.frame_off += take;
+                filled += take;
+                if (pkt.frame_off >= pkt_frames) {
+                    completed.push_back(pkt.ctx);
+                    g_audio_q.pop_front();
+                }
+            }
+            g_audio_q_count.store(static_cast<uint32_t>(g_audio_q.size()), std::memory_order_release);
+        }
+        if (filled < kAudioGrainFrames) {
+            std::memset(&grain[filled * 2u], 0, (kAudioGrainFrames - filled) * 2u * sizeof(int16_t));
+        }
         if (g_audio_paused.load(std::memory_order_relaxed)) {
             std::memset(grain, 0, sizeof(grain));
-        } else {
-            const int vol = g_ps5_audio_volume_pct.load(std::memory_order_relaxed);
-            uint32_t filled = 0;
-            {
-                std::lock_guard<std::mutex> lk(g_audio_mtx);
-                while (filled < kAudioGrainFrames && !g_audio_q.empty()) {
-                    Ps5AudioPacket &pkt = g_audio_q.front();
-                    uint32_t pkt_frames = static_cast<uint32_t>(pkt.pcm.size() / 2u);
-                    uint32_t rem = (pkt.frame_off < pkt_frames) ? (pkt_frames - pkt.frame_off) : 0u;
-                    uint32_t take = std::min(kAudioGrainFrames - filled, rem);
-                    for (uint32_t i = 0; i < take; ++i) {
-                        int32_t l = pkt.pcm[(pkt.frame_off + i) * 2u + 0u];
-                        int32_t r = pkt.pcm[(pkt.frame_off + i) * 2u + 1u];
-                        if (vol != 100) {
-                            l = (l * vol) / 100;
-                            r = (r * vol) / 100;
-                        }
-                        grain[(filled + i) * 2u + 0u] = static_cast<int16_t>(l);
-                        grain[(filled + i) * 2u + 1u] = static_cast<int16_t>(r);
-                    }
-                    pkt.frame_off += take;
-                    filled += take;
-                    if (pkt.frame_off >= pkt_frames) {
-                        completed.push_back(pkt.ctx);
-                        g_audio_q.pop_front();
-                    }
-                }
-                g_audio_q_count.store(static_cast<uint32_t>(g_audio_q.size()), std::memory_order_release);
-            }
-            if (filled < kAudioGrainFrames) {
-                std::memset(&grain[filled * 2u], 0, (kAudioGrainFrames - filled) * 2u * sizeof(int16_t));
-            }
         }
 
         if (g_audio_handle >= 0) {
@@ -801,10 +803,20 @@ void read_pad(PadState &p) {
         raw_ps5 |= d.buttons;
     }
 
-    /* Route PS5 HUD / Essential Menu combo & navigation first; consume input when menu is open */
-    if (ps5_hud_process_pad(raw_ps5)) {
+    /* Route PS5 HUD / Essential Menu combo & navigation first; pulse a clean native Start
+     * (kPlus) press when the overlay opens so cutscenes/gameplay pause natively without A/V drift. */
+    static uint64_t g_auto_pause_until_ns = 0;
+    const bool menu_consumed = ps5_hud_process_pad(raw_ps5);
+    if (g_ps5_request_native_pause.exchange(false, std::memory_order_acq_rel)) {
+        g_auto_pause_until_ns = now + 100000000ULL;
+    }
+    if (menu_consumed) {
+        if (now < g_auto_pause_until_ns) {
+            p.buttons = kPlus;
+        }
         return;
     }
+    g_auto_pause_until_ns = 0;
 
     p.buttons |= inj_nx;
     if (!pad_ok) {

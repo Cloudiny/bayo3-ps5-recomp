@@ -88,6 +88,78 @@ def test_fetch_mods_and_detail_parse_gamebanana_v11() -> None:
     assert detail.files[0].filename == "umbra_outfit.zip"
 
 
+def test_fetch_categories_pagination_sections_and_sound_detail() -> None:
+    calls: list[str] = []
+
+    def _fake_get(url: str) -> object:
+        calls.append(url)
+        if "Mod/Categories" in url:
+            return [
+                {"_idRow": 20013, "_sName": "Skins", "_nItemCount": 115},
+                {"_idRow": 19771, "_sName": "Other/Misc", "_nItemCount": 27},
+                {"_idRow": 19772, "_sName": "GUIs", "_nItemCount": 1},
+            ]
+        if "_csvModelInclusions=Sound" in url:
+            return {
+                "_aMetadata": {"_nRecordCount": 3, "_nPerpage": 15, "_bIsComplete": True},
+                "_aRecords": [
+                    {
+                        "_idRow": 69969,
+                        "_sName": "Al Fine Voice Pack",
+                        "_sModelName": "Sound",
+                        "_nViewCount": 420,
+                        "_nLikeCount": 12,
+                    }
+                ],
+            }
+        if "Mod/Index" in url:
+            return {
+                "_aMetadata": {"_nRecordCount": 115, "_nPerpage": 30, "_bIsComplete": False},
+                "_aRecords": [
+                    {"_idRow": 300 + i, "_sName": f"Skin {i}", "_sModelName": "Mod"} for i in range(30)
+                ],
+            }
+        if "Subfeed" in url and "_nPage=1" in url:
+            return {
+                "_aMetadata": {"_nRecordCount": 146, "_nPerpage": 15, "_bIsComplete": False},
+                "_aRecords": [{"_idRow": 100 + i, "_sName": f"All P1 {i}"} for i in range(15)],
+            }
+        if "Subfeed" in url and "_nPage=2" in url:
+            return {
+                "_aMetadata": {"_nRecordCount": 146, "_nPerpage": 15, "_bIsComplete": False},
+                "_aRecords": [{"_idRow": 200 + i, "_sName": f"All P2 {i}"} for i in range(15)],
+            }
+        if "Sound/69969/ProfilePage" in url:
+            return {"_idRow": 69969, "_sName": "Al Fine Voice Pack", "_sText": "BGM swap", "_aFiles": []}
+        return {"_aMetadata": {"_nRecordCount": 1, "_bIsComplete": True}, "_aRecords": []}
+
+    with mock.patch("builder.gamebanana._http_get_json", side_effect=_fake_get):
+        cats = gamebanana.fetch_categories(17404)
+        assert [(c.name, c.item_count, c.model_name) for c in cats] == [
+            ("Skins", 115, "Mod"),
+            ("Other/Misc", 27, "Mod"),
+            ("GUIs", 1, "Mod"),
+            ("Sounds", 3, "Sound"),
+        ]
+
+        all_p1 = gamebanana.fetch_mods_page(17404, page=1, per_page=30)
+        assert len(all_p1.mods) == 30
+        assert all_p1.total_count == 146
+        assert all_p1.is_complete is False
+
+        skins_p1 = gamebanana.fetch_mods_page(17404, page=1, per_page=30, category_id=20013, sort="most_downloaded")
+        assert len(skins_p1.mods) == 30
+        assert skins_p1.total_count == 115
+        assert any("Generic_Category%5D=20013" in u and "Generic_MostDownloaded" in u for u in calls)
+
+        snd_p1 = gamebanana.fetch_mods_page(17404, page=1, category_id=-1, model_name="Sound")
+        assert snd_p1.mods[0].model_name == "Sound"
+
+        snd_detail = gamebanana.fetch_mod_detail(69969, model_name="Sound")
+        assert snd_detail.mod.model_name == "Sound"
+        assert "Sound/69969/ProfilePage" in calls[-1]
+
+
 def test_stage_romfs_mod_normalizes_extract_and_loose_paths(tmp_path: Path) -> None:
     mods_dir = tmp_path / "mods"
 
