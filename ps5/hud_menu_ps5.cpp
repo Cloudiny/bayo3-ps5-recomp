@@ -37,7 +37,7 @@ void log_line(const char *line);
 std::atomic<int> g_ps5_audio_volume_pct{100};
 std::atomic<bool> g_ps5_swap_confirm{false}; /* false: Circle=A (Switch), true: Cross=A (PS5) */
 std::atomic<float> g_ps5_render_scale{1.0f};
-std::atomic<int> g_ps5_framegen_mode{1}; /* 0=OFF, 1=2X (default ON for smooth 50-60 FPS combat) */
+std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF (default: zero-flicker native + FSR 1.0), 1=2X */
 
 namespace {
 

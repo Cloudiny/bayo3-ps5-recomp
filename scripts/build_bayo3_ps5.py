@@ -553,15 +553,15 @@ __asm__(
         "#endif\n"
     )
     nvn_vk_patched = nvn_vk_patched.replace(
-        "    if (!g_swapchain && !make_swapchain()) return;\n",
-        "    if (!g_swapchain && !make_swapchain()) return;\n"
+        "    const uint64_t t_queue = plat::monotonic_ns();\n"
+        "    r = p_vkQueuePresentKHR(g_queue, &pi);\n",
         "#if defined(__PROSPERO__)\n"
-        "    if (GpuImage* fg_src = image_of(texture)) {\n"
-        "        ps5_framegen_maybe_present_mid(g_physical, g_device, g_queue, g_family, g_swapchain,\n"
-        "                                       g_sc_images, g_sc_extent, fg_src->image, fg_src->width,\n"
-        "                                       fg_src->height, fg_src->layout, crop);\n"
-        "    }\n"
-        "#endif\n",
+        "    ps5_framegen_maybe_present_mid(g_physical, g_device, g_queue, g_family, g_swapchain,\n"
+        "                                   g_sc_images, g_sc_extent, dst.image, g_sc_extent.width,\n"
+        "                                   g_sc_extent.height, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, nullptr);\n"
+        "#endif\n"
+        "    const uint64_t t_queue = plat::monotonic_ns();\n"
+        "    r = p_vkQueuePresentKHR(g_queue, &pi);\n",
         1,
     )
     nvn_vk_patched = nvn_vk_patched.replace(
