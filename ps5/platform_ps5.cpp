@@ -994,16 +994,21 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_COPY_BEHIND", "2", 0);
     setenv("NX_COPY_THREADS", "2", 0);
     setenv("NX_DEFER_WRITEBACK", "1", 0);
+    setenv("NX_DESCRIPTOR_TEMPLATE", "1", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);
-    /* Native 1080p + AMD FSR 1.0 (EASU + RCAS) + 16x AF + highest model LOD (1440p selectable in menu) */
+    /* Stable 30 FPS pacing by default (eliminates 16->50->33ms stutter); selectable 30/60 in Umbran Menu */
+    std::string saved_cap = nx::plat::setting("fps_cap");
+    if (saved_cap.empty() || saved_cap == "30") {
+        setenv("NX_FPS_CAP", "30", 0);
+    }
+    /* Native 1080p + AMD FSR 1.0 (EASU + RCAS) + 16x AF (use game's native LOD to save guest CPU in combat) */
     std::string saved_res = nx::plat::setting("render_res");
     setenv("NX_RENDER_RES", saved_res.empty() ? "1920x1080" : saved_res.c_str(), 0);
     setenv("NX_FSR", "1", 0);
     setenv("NX_FSR_SHARP", "0.2", 0);
     setenv("NX_ANISO", "16", 0);
-    setenv("NX_MODEL_LOD", "highest", 0);
 
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";
