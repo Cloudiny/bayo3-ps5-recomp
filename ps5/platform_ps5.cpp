@@ -963,6 +963,7 @@ int main(int /*argc*/, char ** /*argv*/) {
     /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes off the replay thread */
     setenv("NX_COPY_BEHIND", "2", 0);
     setenv("NX_COPY_THREADS", "4", 0);
+    setenv("NX_DEFER_WRITEBACK", "1", 0);
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);

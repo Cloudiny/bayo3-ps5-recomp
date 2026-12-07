@@ -37,7 +37,7 @@ void log_line(const char *line);
 std::atomic<int> g_ps5_audio_volume_pct{100};
 std::atomic<bool> g_ps5_swap_confirm{false}; /* false: Circle=A (Switch), true: Cross=A (PS5) */
 std::atomic<float> g_ps5_render_scale{1.0f};
-std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF, 1=2X */
+std::atomic<int> g_ps5_framegen_mode{1}; /* 0=OFF, 1=2X (default ON for smooth 50-60 FPS combat) */
 
 namespace {
 
@@ -499,7 +499,7 @@ bool g_menu_open = false;
 bool g_hud_enabled = true;
 bool g_ini_synced = false;
 int g_selected_row = 0;
-constexpr int kMenuRows = 7;
+constexpr int kMenuRows = 8;
 
 const int kVolSteps[] = {100, 75, 50, 25, 0};
 int g_vol_idx = 0;
@@ -542,9 +542,11 @@ std::vector<uint8_t> g_rgba;
 uint32_t g_rgba_w = 0;
 uint32_t g_rgba_h = 0;
 
-/* Live FPS measurement updated in settings_panel() each present */
+/* Live FPS measurement updated in settings_panel() each present + FrameGen mid-frames */
 uint64_t g_fps_last_tsc = 0;
 uint64_t g_fps_frames = 0;
+std::atomic<uint64_t> g_fg_extra_frames{0};
+bool g_fg_active_recently = false;
 float g_fps_value = 0.0f;
 float g_ms_value = 0.0f;
 uint64_t g_tsc_freq_cached = 0;
@@ -587,6 +589,8 @@ void load_ps5_ini_once_locked() {
                 }
             } else if (std::strcmp(key, "swap_confirm") == 0) {
                 g_ps5_swap_confirm.store(std::atoi(val) != 0, std::memory_order_release);
+            } else if (std::strcmp(key, "frame_gen") == 0) {
+                g_ps5_framegen_mode.store(std::atoi(val) != 0 ? 1 : 0, std::memory_order_release);
             }
         }
         std::fclose(f);
@@ -616,6 +620,7 @@ void save_ps5_ini_locked() {
         std::fprintf(f, "audio_volume = %d\n", kVolSteps[g_vol_idx]);
         std::fprintf(f, "render_res = %s\n", kResOpts[g_res_idx].value);
         std::fprintf(f, "language = %s\n", kLangOpts[g_lang_idx].code);
+        std::fprintf(f, "frame_gen = %d\n", g_ps5_framegen_mode.load() ? 1 : 0);
         std::fprintf(f, "swap_confirm = %d\n", g_ps5_swap_confirm.load() ? 1 : 0);
         std::fclose(f);
     }
@@ -628,7 +633,7 @@ void save_ps5_ini_locked() {
 }
 
 void render_hud_locked() {
-    constexpr uint32_t W = 336;
+    constexpr uint32_t W = 368;
     constexpr uint32_t H = 44;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
@@ -672,17 +677,18 @@ void render_hud_locked() {
     /* Mini glowing Umbran Moon & gold diamond emblem on left */
     draw_diamond(g_rgba, W, H, 20.0f, cy, 5.5f, kGoldBright, kMagentaGlow);
 
-    draw_text(g_rgba, W, H, 34, 15, 2, "BAYO3", kGoldBright, 2);
-    fill_rect_blend(g_rgba, W, H, 108, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
+    draw_text(g_rgba, W, H, 34, 15, 2, g_fg_active_recently ? "BAYO3 FG" : "BAYO3", kGoldBright, 2);
+    const int div_x = g_fg_active_recently ? 142 : 108;
+    fill_rect_blend(g_rgba, W, H, div_x, 12, 1, 20, {0xc7, 0x7d, 0xff, 0x88});
 
     char ftxt[24];
     std::snprintf(ftxt, sizeof(ftxt), "%4.1f FPS", g_fps_value);
     Rgba fcol = (g_fps_value > 0.1f && g_fps_value < 25.0f) ? kCrimson : kStarlight;
-    draw_text(g_rgba, W, H, 120, 15, 2, ftxt, fcol, 2);
+    draw_text(g_rgba, W, H, div_x + 12, 15, 2, ftxt, fcol, 2);
 
     char mtxt[24];
     std::snprintf(mtxt, sizeof(mtxt), "%4.1f MS", g_ms_value);
-    draw_text(g_rgba, W, H, 232, 15, 2, mtxt, kLavender, 1);
+    draw_text(g_rgba, W, H, div_x + 124, 15, 2, mtxt, kLavender, 1);
 
     ++g_ui_version;
 }
@@ -690,7 +696,7 @@ void render_hud_locked() {
 void render_menu_locked() {
     load_ps5_ini_once_locked();
     constexpr uint32_t W = 680;
-    constexpr uint32_t H = 580;
+    constexpr uint32_t H = 626;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
@@ -787,6 +793,7 @@ void render_menu_locked() {
         "FPS HUD",
         "AUDIO VOLUME",
         "RESOLUTION",
+        "FRAME GEN",
         "LANGUAGE",
         "CONFIRM BUTTON",
         "SAVE & RESUME",
@@ -796,8 +803,8 @@ void render_menu_locked() {
     for (int i = 0; i < kMenuRows; ++i) {
         const int ry = 172 + i * 48;
         const bool sel = (i == g_selected_row);
-        const bool is_exit = (i == 6);
-        const bool is_save = (i == 5);
+        const bool is_exit = (i == 7);
+        const bool is_save = (i == 6);
 
         if (sel) {
             Rgba row_l = is_exit ? Rgba{0x4b, 0x10, 0x2a, 0xd8} : Rgba{0x3c, 0x17, 0x66, 0xdc};
@@ -867,6 +874,19 @@ void render_menu_locked() {
             draw_text(g_rgba, W, H, static_cast<int>(bar_x + 138.0f), ry + 13, 2, rtxt,
                       sel ? kGoldBright : kLavender, 2, false);
         } else if (i == 3) {
+            /* FrameGen 2X (PS5 RDNA 2) Toggle Switch Pill */
+            const bool fg_on = (g_ps5_framegen_mode.load(std::memory_order_relaxed) != 0);
+            draw_round_pill(g_rgba, W, H, ctrl_x + 48.0f, static_cast<float>(ry + 9), 160.0f, 22.0f, 11.0f,
+                            fg_on ? Rgba{0x5a, 0x22, 0x99, 0xee} : Rgba{0x1a, 0x12, 0x29, 0xdd},
+                            fg_on ? Rgba{0xc7, 0x35, 0xe8, 0xee} : Rgba{0x24, 0x19, 0x36, 0xdd},
+                            fg_on ? kGoldBright : kVioletDeep, 1.0f);
+            draw_diamond(g_rgba, W, H, fg_on ? (ctrl_x + 194.0f) : (ctrl_x + 62.0f),
+                         static_cast<float>(ry + 20), 5.0f, fg_on ? kGoldBright : kLavender,
+                         fg_on ? kMagentaGlow : Rgba{0, 0, 0, 0});
+            const char *fgtxt = fg_on ? "2X (PS5)" : "OFF";
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + (fg_on ? 72.0f : 112.0f)), ry + 13, 2, fgtxt,
+                      fg_on ? kStarlight : kLavender, 1, false);
+        } else if (i == 4) {
             /* Language Selector Pill (writes bayo3.ini + language.txt) */
             char ltxt[32];
             std::snprintf(ltxt, sizeof(ltxt), "< %s >", kLangOpts[g_lang_idx].label);
@@ -876,7 +896,7 @@ void render_menu_locked() {
             int lw_t = measure_text(ltxt, 2, 1);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - lw_t) * 0.5f), ry + 13, 2, ltxt,
                       sel ? kStarlight : kLavender, 1, false);
-        } else if (i == 4) {
+        } else if (i == 5) {
             /* Confirm Button Pill */
             const bool swap = g_ps5_swap_confirm.load();
             const char *btxt = swap ? "CROSS (PS5)" : "CIRCLE (NX)";
@@ -886,7 +906,7 @@ void render_menu_locked() {
             int bw_t = measure_text(btxt, 2, 1);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - bw_t) * 0.5f), ry + 13, 2, btxt,
                       sel ? kStarlight : kLavender, 1, false);
-        } else if (i == 5) {
+        } else if (i == 6) {
             /* Save & Resume Action Pill */
             draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
                             sel ? Rgba{0x6b, 0x4b, 0x18, 0xe8} : Rgba{0x22, 0x14, 0x35, 0xc0},
@@ -896,7 +916,7 @@ void render_menu_locked() {
             int aw = measure_text(atxt, 2, 2);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 80.0f + (128.0f - aw) * 0.5f), ry + 13, 2, atxt,
                       sel ? kStarlight : kGoldBright, 2, false);
-        } else if (i == 6) {
+        } else if (i == 7) {
             /* Exit to PS5 Home Action Pill */
             draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
                             sel ? Rgba{0x7a, 0x16, 0x3d, 0xe8} : Rgba{0x24, 0x0c, 0x1d, 0xc0},
@@ -973,15 +993,20 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                 dirty = true;
                 break;
             case 3:
-                g_lang_idx = (g_lang_idx + (dir > 0 ? 1 : (kLangCount - 1))) % kLangCount;
+                g_ps5_framegen_mode.store(g_ps5_framegen_mode.load(std::memory_order_relaxed) ? 0 : 1,
+                                          std::memory_order_release);
                 dirty = true;
                 break;
             case 4:
+                g_lang_idx = (g_lang_idx + (dir > 0 ? 1 : (kLangCount - 1))) % kLangCount;
+                dirty = true;
+                break;
+            case 5:
                 g_ps5_swap_confirm.store(!g_ps5_swap_confirm.load(std::memory_order_relaxed),
                                          std::memory_order_release);
                 dirty = true;
                 break;
-            case 5:
+            case 6:
                 if (pressed & (kBtnCross | kBtnCircle)) {
                     save_ps5_ini_locked();
                     g_menu_open = false;
@@ -989,7 +1014,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                     return true;
                 }
                 break;
-            case 6:
+            case 7:
                 if (pressed & (kBtnCross | kBtnCircle)) {
                     save_ps5_ini_locked();
                     log_line("[bayo3-ps5] Exit to PS5 Home selected from Umbran Menu");
@@ -1007,10 +1032,15 @@ bool ps5_hud_process_pad(uint32_t buttons) {
     return true;
 }
 
+void ps5_hud_note_fg_frame() {
+    g_fg_extra_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
 const uint8_t *settings_panel(uint32_t /*target_h*/, uint32_t &w, uint32_t &h, uint64_t &version) {
     std::lock_guard<std::mutex> lk(g_ui_mtx);
+    load_ps5_ini_once_locked();
 
-    /* Update live FPS every ~0.5 s using calibrated PS5 TSC */
+    /* Update live FPS every ~0.5 s using calibrated PS5 TSC (includes FrameGen presented frames) */
     if (g_tsc_freq_cached == 0) {
         g_tsc_freq_cached = sceKernelGetTscFrequency();
         if (g_tsc_freq_cached == 0) g_tsc_freq_cached = 1000000000ULL;
@@ -1021,7 +1051,10 @@ const uint8_t *settings_panel(uint32_t /*target_h*/, uint32_t &w, uint32_t &h, u
         g_fps_last_tsc = now_tsc;
     } else if (now_tsc - g_fps_last_tsc >= g_tsc_freq_cached / 2u) {
         double secs = static_cast<double>(now_tsc - g_fps_last_tsc) / static_cast<double>(g_tsc_freq_cached);
-        g_fps_value = static_cast<float>(static_cast<double>(g_fps_frames) / secs);
+        uint64_t extra = g_fg_extra_frames.exchange(0, std::memory_order_relaxed);
+        g_fg_active_recently = (extra > 0);
+        double total_frames = static_cast<double>(g_fps_frames + extra);
+        g_fps_value = static_cast<float>(total_frames / secs);
         g_ms_value = g_fps_value > 0.01f ? (1000.0f / g_fps_value) : 0.0f;
         g_fps_last_tsc = now_tsc;
         g_fps_frames = 0;

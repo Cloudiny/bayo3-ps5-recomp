@@ -149,6 +149,7 @@ PS5_CPP_SOURCES: tuple[str, ...] = (
     "ps5/memguard_ps5.cpp",
     "ps5/movie_ps5.cpp",
     "ps5/hud_menu_ps5.cpp",
+    "ps5/framegen_ps5.cpp",
 )
 
 PS5_C_SOURCES: tuple[str, ...] = (
@@ -531,7 +532,8 @@ __asm__(
         "runtime/src/nvn/nvn_written.cpp",
     ):
         dst = stage_nvn / Path(cb_user).name
-        dst.write_bytes((UPSTREAM_ROOT / cb_user).read_bytes())
+        raw_text = (UPSTREAM_ROOT / cb_user).read_text(encoding="utf-8")
+        _write_if_changed(dst, raw_text)
         staged_nvn_map[cb_user] = dst
 
     nvn_vk_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_vk.cpp").read_text(encoding="utf-8")
@@ -539,6 +541,32 @@ __asm__(
         "    const int32_t x = (int32_t(g_sc_extent.width) - bw) / 2, y = (int32_t(g_sc_extent.height) - bh) / 2;",
         "    const int32_t x = plat::settings_panel_open() ? (int32_t(g_sc_extent.width) - bw) / 2 : 28;\n"
         "    const int32_t y = plat::settings_panel_open() ? (int32_t(g_sc_extent.height) - bh) / 2 : 24;",
+        1,
+    )
+    fg_decl = (
+        "#if defined(__PROSPERO__)\n"
+        "void ps5_framegen_reset();\n"
+        "void ps5_framegen_maybe_present_mid(VkPhysicalDevice phys, VkDevice dev, VkQueue queue, uint32_t qfam,\n"
+        "                                    VkSwapchainKHR swapchain, const std::vector<VkImage> &sc_images,\n"
+        "                                    VkExtent2D sc_extent, VkImage src_img, uint32_t src_w, uint32_t src_h,\n"
+        "                                    VkImageLayout src_layout, const int32_t *crop);\n"
+        "#endif\n"
+    )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "    if (!g_swapchain && !make_swapchain()) return;\n",
+        "    if (!g_swapchain && !make_swapchain()) return;\n"
+        "#if defined(__PROSPERO__)\n"
+        "    if (GpuImage* fg_src = image_of(texture)) {\n"
+        "        ps5_framegen_maybe_present_mid(g_physical, g_device, g_queue, g_family, g_swapchain,\n"
+        "                                       g_sc_images, g_sc_extent, fg_src->image, fg_src->width,\n"
+        "                                       fg_src->height, fg_src->layout, crop);\n"
+        "    }\n"
+        "#endif\n",
+        1,
+    )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "namespace nx::nvn {\n",
+        "namespace nx::nvn {\n" + fg_decl,
         1,
     )
     staged_nvn_vk = stage_nvn / "nvn_vk.cpp"

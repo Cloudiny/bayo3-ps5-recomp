@@ -126,7 +126,7 @@ def test_gui_has_bayo3_umbran_violet_theme() -> None:
 def test_ps5_cpp20_bridge_cross_compiles(tmp_path: Path) -> None:
     sdk = bayo3_build.resolve_ps5_sdk()
     objs = bayo3_build.verify_ps5_cpp_bridge(sdk, tmp_path)
-    assert len(objs) == 5
+    assert len(objs) == 6
     for obj in objs:
         assert obj.is_file() and obj.stat().st_size > 0
 
