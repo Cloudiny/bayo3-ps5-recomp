@@ -159,7 +159,8 @@ int port_ps5_mem_back_range(uint64_t addr, uint64_t n, int require_rw) {
         }
         size_t len = static_cast<size_t>(run_end - cur);
         int64_t phys = 0;
-        if (sceKernelAllocateDirectMemory(0, dmem_end, len, unit, 3 /* SCE_KERNEL_WB_ONION */, &phys) != 0) {
+        /* PS5_KERNEL_DIRECT_TYPE_CPU (12) = CPU-cached WB Onion! Never pass 3 (WC Garlic -> 0.10 GB/s reads!) */
+        if (sceKernelAllocateDirectMemory(0, dmem_end, len, unit, 12 /* PS5_KERNEL_DIRECT_TYPE_CPU */, &phys) != 0) {
             return -1;
         }
         /* Golden Rule §2.1: zero in private kernel-chosen VA before mapping into shared guest VA */

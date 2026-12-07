@@ -529,6 +529,31 @@ __asm__(
     staged_nvn_vk.write_text(nvn_vk_patched, encoding="utf-8")
     staged_nvn_map["runtime/src/nvn/nvn_vk.cpp"] = staged_nvn_vk
 
+    # Stage PS5-optimized nvn_caps.cpp: prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (type 3 DVC/h1 UMA)
+    # over slow heap-0 GTT (type 2/5 ~0.10 GB/s) on PS5 RADV!
+    nvn_caps_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_caps.cpp").read_text(encoding="utf-8")
+    nvn_caps_patched = nvn_caps_src.replace(
+        "    const VkMemoryPropertyFlags plain = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;",
+        "    const VkMemoryPropertyFlags plain = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;\n"
+        "#if defined(__PROSPERO__)\n"
+        "    {\n"
+        "        const VkMemoryPropertyFlags uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | plain;\n"
+        "        VkPhysicalDeviceMemoryProperties mp{};\n"
+        "        p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp);\n"
+        "        for (uint32_t k = 0; k < mp.memoryTypeCount; k++)\n"
+        "            if ((bits >> k & 1) && (mp.memoryTypes[k].propertyFlags & uma) == uma) {\n"
+        "                static bool said_uma = false;\n"
+        "                if (!said_uma) said_uma = true, log(\"nvn/vk: uploads in PS5 UMA device-local coherent memory (type %u)\", k);\n"
+        "                return k;\n"
+        "            }\n"
+        "    }\n"
+        "#endif",
+        1,
+    )
+    staged_nvn_caps = stage_nvn / "nvn_caps.cpp"
+    staged_nvn_caps.write_text(nvn_caps_patched, encoding="utf-8")
+    staged_nvn_map["runtime/src/nvn/nvn_caps.cpp"] = staged_nvn_caps
+
     all_objs: list[Path] = []
     for rel in UPSTREAM_RUNTIME_SOURCES:
         if rel == "runtime/src/svc_opus.cpp":

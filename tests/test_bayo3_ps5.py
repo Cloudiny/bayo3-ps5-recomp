@@ -135,6 +135,9 @@ def test_platform_ps5_memory_and_ipc_guards() -> None:
     src = (PROJECT_ROOT / "ps5" / "platform_ps5.cpp").read_text(encoding="utf-8")
     # Exact 5-region guest-VA guard in read_at prevents mspace host-heap corruption in unreserved VA holes
     assert "is_bayo3_guest_va" in src and "BAYO3_PS5_NX_BASE" in src
+    # Guest DMEM MUST use PS5_KERNEL_DIRECT_TYPE_CPU (12 = WB Onion), NEVER 3 (WC Garlic -> 0.10 GB/s reads!)
+    assert "12 /* PS5_KERNEL_DIRECT_TYPE_CPU */" in src
+    assert "3 /* SCE_KERNEL_WB_ONION */" not in src
     # decommit -> commit must restore RW permissions and zero re-committed units
     assert "g_decommitted_units" in src
     # SIGSEGV/SIGBUS handler must delegate to write_watch_fault (page_watch + texture write_watch)
