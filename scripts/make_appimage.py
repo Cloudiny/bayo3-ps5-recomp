@@ -228,7 +228,7 @@ def stage_appdir(
         (share_root / "third_party").mkdir(parents=True, exist_ok=True)
         _copy_clean_tree(upstream_src, share_root / "third_party" / "upstream")
 
-    for doc_name in ("port_config.json", "LICENSE", "LICENSE-MIT", "CREDITS.md", "README.md", "PORT_BOOTSTRAP.md", "requirements.txt"):
+    for doc_name in ("port_config.json", "LICENSE", "LICENSE-MIT", "NOTICE", "CREDITS.md", "README.md", "PORT_BOOTSTRAP.md", "requirements.txt"):
         src_doc = PROJECT_ROOT / doc_name
         if src_doc.is_file():
             shutil.copy2(src_doc, share_root / doc_name)

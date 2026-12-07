@@ -141,5 +141,5 @@ python3 scripts/make_windows_builder.py \
 
 ## Licensing & Attribution
 
-- PS5 platform layer, Builder GUI, GameBanana integration, and packaging scripts are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
+- PS5 platform layer, Builder GUI, GameBanana integration, and packaging scripts are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)) with **GPLv3 Section 7(b) Author Attribution** ([NOTICE](NOTICE)): the brief PS5 startup boot toast, in-game Umbran Menu credit (`GITHUB.COM/CLOUDINY`), and Builder repo attribution are designated as *Appropriate Legal Notices* and must be preserved in redistributed or modified builds.
 - Vendored upstream components from [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp), `SuperMarioWonderRecomp`, and `Witch-Time` preserve their original **MIT** ([LICENSE-MIT](LICENSE-MIT)) and **GPL-3.0-or-later** notices; bundled MIT SPIR-V translator notices live under `tools/bayo3_shader_harness/LICENSE.*`; see [CREDITS.md](CREDITS.md) and `third_party/upstream/docs/LICENSING.md`.
