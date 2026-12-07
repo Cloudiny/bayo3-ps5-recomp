@@ -48,17 +48,17 @@ Only the open-source **PS5 Homebrew SDK (`ps5-kit-v1`)** is external — no prop
 
 - **Arch Linux / CachyOS / SteamOS / EndeavourOS:**
   ```bash
-  sudo pacman -S --needed base-devel git python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers spirv-tools dotnet-sdk
+  sudo pacman -S --needed base-devel git python python-pip ninja zstd opus tar squashfs-tools curl vulkan-headers spirv-tools dotnet-sdk 7zip
   ```
 - **Ubuntu 24.04+ / Debian / Linux Mint:**
   ```bash
   sudo apt update
-  sudo apt install -y build-essential clang lld git python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libvulkan-dev spirv-tools libxcb-cursor0 libegl1 libxkbcommon-x11-0
+  sudo apt install -y build-essential clang lld git python3 python3-venv python3-pip ninja-build zstd libzstd-dev libopus-dev tar squashfs-tools curl libvulkan-dev spirv-tools p7zip-full libxcb-cursor0 libegl1 libxkbcommon-x11-0
   # Install .NET 10 SDK (via apt if available or official dotnet-install.sh --channel 10.0)
   ```
 - **Fedora:**
   ```bash
-  sudo dnf install -y @development-tools clang lld git python3 python3-pip ninja-build zstd libzstd-devel opus-devel tar squashfs-tools curl vulkan-headers spirv-tools dotnet-sdk-10.0
+  sudo dnf install -y @development-tools clang lld git python3 python3-pip ninja-build zstd libzstd-devel opus-devel tar squashfs-tools curl vulkan-headers spirv-tools p7zip-plugins dotnet-sdk-10.0
   ```
 
 ### 2. Download & Extract `ps5-kit-v1` (NO `--strip-components=1`)
@@ -82,41 +82,42 @@ python3 scripts/setup_ps5_sdk.py --download
 
 ---
 
-## Quickstart
+## Quickstart (From a Clean Clone)
 
-### Build Shader Harness & Verify PS5 C++20 Cross-Compilation
+### 1. Clone, Create Python Virtual Environment & Build the Linux AppImage
+
+Make sure `ps5-kit-v1` is extracted to `~/ps5-kit` first (step 2 above — verify `~/ps5-kit/kit/kit.json` and `~/ps5-kit/tools/bin/clang` exist):
 
 ```bash
-python3 scripts/build_shader_harness.py
-python3 scripts/build_bayo3_ps5.py --check-toolchain
-python3 scripts/build_bayo3_ps5.py --runtime-only -j 12
+git clone https://github.com/Cloudiny/bayo3-ps5-recomp.git
+cd bayo3-ps5-recomp
+
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# Build the Linux AppImage (out/PS5Bayo3Builder-v0.1.0-linux-x64.AppImage)
+.venv/bin/python scripts/make_appimage.py
+
+# Launch PS5Bayo3Builder (auto-detects ~/ps5-kit, or override via BAYO3_PS5_SDK_SRC)
+BAYO3_PS5_SDK_SRC=~/ps5-kit ./out/PS5Bayo3Builder-v0.1.0-linux-x64.AppImage
 ```
 
-### Audit & Build From Your Decrypted Bayonetta 3 v1.2.0 Dump
+> **Note:** On Arch/CachyOS/Ubuntu, `scripts/make_appimage.py` requires `appimagetool` on `PATH` (or `~/.local/bin/appimagetool`). You can also launch the GUI directly without packaging via `.venv/bin/python -m builder.gui`.
+
+### 2. Optional: CLI Build & Verify PS5 C++20 Cross-Compilation
 
 ```bash
-python3 scripts/bayo3_preflight_audit.py /path/to/bayo3_1.2.0_decrypted
-python3 scripts/build_bayo3_ps5.py --game-dir /path/to/bayo3_1.2.0_decrypted --out-dir out/PPSA99204
-python3 scripts/prepare_bayo3_shaders.py --game-dir /path/to/bayo3_1.2.0_decrypted --out-dir out/PPSA99204/spirv
+.venv/bin/python scripts/build_bayo3_ps5.py --check-toolchain
+.venv/bin/python scripts/bayo3_preflight_audit.py /path/to/bayo3_1.2.0_decrypted
+.venv/bin/python -m builder.cli --build --build-ffpkg --game-dir /path/to/bayo3_1.2.0_decrypted --storage /mnt/ext1
 ```
 
-Or launch the unified CLI / Desktop GUI (`1440p` @ `60 FPS`, Top-Right HUD, ShadowMountPlus `.ffpkg`):
+### 3. Package Complete Offline Windows x64 WSL2 ZIP
 
 ```bash
-python3 -m builder.gui
-# CLI build + .ffpkg:
-python3 -m builder.cli --build --build-ffpkg --game-dir /path/to/bayo3_1.2.0_decrypted --storage /mnt/ext1
-```
-
-### Package Releases (Linux AppImage & Complete Offline Windows WSL2 ZIP)
-
-```bash
-# Linux AppImage (out/PS5Bayo3Builder-v0.1.0-linux-x64.AppImage)
-python3 scripts/make_appimage.py
-
 # Complete Offline Windows x64 Builder (PS5Bayo3Builder.exe + runtime + project + wsl-rootfs.tar + ps5-kit-v1.tar.zst)
-python3 scripts/prepare_private_wsl_image.py --docker --out out
-python3 scripts/make_windows_builder.py \
+.venv/bin/python scripts/prepare_private_wsl_image.py --docker --out out
+.venv/bin/python scripts/make_windows_builder.py \
   --rootfs out/wsl-rootfs.tar \
   --rootfs-sha256 out/wsl-rootfs.tar.sha256 \
   --package-manifest out/wsl-rootfs-packages.txt \
