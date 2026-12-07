@@ -14,9 +14,10 @@ Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-plat
 ## Release v0.1.0 Highlights
 
 - **100% Self-Contained Pipeline:** Fresh clones bundle `third_party/upstream/`, framework-dependent MIT `.NET 10` `tools/bayo3_shader_harness/`, `tools/ufs2tool/`, `tools/nxshader/` Kraken source builder, and procedural Umbran Triple-Moon 4K `BC7_UNORM` artwork. Only the open-source `ps5-kit-v1` SDK (`ps5-kit-v1.tar.zst`) is shipped separately in the same `v0.1.0` release.
-- **Native PS5 Display & Frame Pacing (No FrameGen 2X):**
-  - **`1440p` (`2560x1440`) Standard (Default)** locked at native 60 FPS with calibrated HDMI mode selection (`BAYO3_DISPLAY_HEIGHT`).
-  - **`1080p` (`1920x1080`) Minimum** and **`4K` (`3840x2160`) Experimental**, selectable in the in-game Umbran Menu (`L1+R1+Options` or `L3+R3`) and builder presets.
+- **Native 1440p–4K @ 60 FPS (No FrameGen):**
+  - Runs at **1440p–4K native 60 FPS without FrameGen** (`FrameGen 2X` disabled), with calibrated HDMI mode selection (`BAYO3_DISPLAY_HEIGHT`).
+  - **`1440p` (`2560x1440`) Standard (Default)**, **`4K` (`3840x2160`)**, and **`1080p` (`1920x1080`) Minimum**, selectable live in the in-game Umbran Menu (`L1+R1+Options` or `L3+R3`) and builder presets.
+  - **Tested Hardware:** Extensively tested on a **jailbroken PlayStation 5 Fat (Firmware 13.40)**.
   - **Configurable 5-Position + OFF FPS HUD:** Defaults to **Top-Right** (`top_right`, keeping Bayonetta 3's top-left HP bar clear), switchable live to Top-Center, Top-Left, Bottom-Left, Bottom-Right, or OFF (`bayo3.ini` `fps_hud` / `fps_hud_pos`).
 - **Synchronized Cutscene Audio & Video:** Hardware-paced `NX_PRESENT_QUEUE=3`, `NX_COPY_BEHIND=3`, FFmpeg `AVFrame.pts` frame timestamping (`movie_ps5.cpp`), 8-pixel UV interleave conversion, and automatic `audio_pause()` while the in-game Umbran Menu is open.
 - **4-Page Umbran Builder (`△ / □ / ○ / ✕`) + GameBanana `○ Mods`:**
