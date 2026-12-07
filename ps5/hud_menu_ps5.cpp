@@ -37,6 +37,7 @@ void log_line(const char *line);
 std::atomic<int> g_ps5_audio_volume_pct{100};
 std::atomic<bool> g_ps5_swap_confirm{false}; /* false: Circle=A (Switch), true: Cross=A (PS5) */
 std::atomic<float> g_ps5_render_scale{1.0f};
+std::atomic<int> g_ps5_framegen_mode{0}; /* 0=OFF, 1=2X */
 
 namespace {
 
@@ -461,17 +462,79 @@ void draw_filigree_divider(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
     }
 }
 
+int measure_text_f(const char *text, float scale, int letter_gap) {
+    if (!text || !*text) return 0;
+    int len = static_cast<int>(std::strlen(text));
+    int gw = static_cast<int>(std::round(5.0f * scale));
+    return len * (gw + letter_gap) - letter_gap;
+}
+
+void draw_text_f(std::vector<uint8_t> &buf, uint32_t bw, uint32_t bh,
+                 int x, int y, float scale, const char *text, Rgba col,
+                 int letter_gap = 1, bool shadow = true) {
+    int cx = x;
+    int gw = static_cast<int>(std::round(5.0f * scale));
+    int gh = static_cast<int>(std::round(7.0f * scale));
+    const Rgba sh{0x05, 0x02, 0x0c, static_cast<uint8_t>(col.a * 0.72f)};
+    for (const char *p = text; *p; ++p) {
+        const uint8_t *rows = find_glyph(*p);
+        for (int py = 0; py < gh; ++py) {
+            int ry = std::min(6, static_cast<int>(py / scale));
+            uint8_t bits = rows[ry];
+            for (int px = 0; px < gw; ++px) {
+                int rx = std::min(4, static_cast<int>(px / scale));
+                if (bits & (0x10u >> rx)) {
+                    if (shadow) blend_px(buf, bw, bh, cx + px + 1, y + py + 1, sh);
+                    blend_px(buf, bw, bh, cx + px, y + py, col);
+                }
+            }
+        }
+        cx += gw + letter_gap;
+    }
+}
+
 /* Menu & HUD state */
 std::mutex g_ui_mtx;
 bool g_menu_open = false;
 bool g_hud_enabled = true;
+bool g_ini_synced = false;
 int g_selected_row = 0;
-constexpr int kMenuRows = 6;
+constexpr int kMenuRows = 7;
 
 const int kVolSteps[] = {100, 75, 50, 25, 0};
 int g_vol_idx = 0;
-const float kScaleSteps[] = {1.0f, 0.85f, 0.75f, 0.67f};
-int g_scale_idx = 0;
+
+struct ResOpt {
+    const char *label;
+    const char *value;
+    float scale;
+};
+constexpr ResOpt kResOpts[] = {
+    {"1440P", "2560x1440", 1.33f},
+    {"1080P", "1920x1080", 1.00f},
+    {"900P", "1600x900", 0.83f},
+    {"720P", "1280x720", 0.67f},
+};
+constexpr int kResCount = 4;
+int g_res_idx = 0;
+
+struct LangOpt {
+    const char *label;
+    const char *code;
+};
+constexpr LangOpt kLangOpts[] = {
+    {"ES-LA", "es-419"},
+    {"ES-ES", "es"},
+    {"EN-US", "en-US"},
+    {"JA-JP", "ja"},
+    {"FR-FR", "fr"},
+    {"DE-DE", "de"},
+    {"IT-IT", "it"},
+    {"KO-KR", "ko"},
+    {"ZH-CN", "zh-Hans"},
+};
+constexpr int kLangCount = 9;
+int g_lang_idx = 0; /* default ES-LA */
 
 uint32_t g_prev_btns = 0;
 uint64_t g_ui_version = 1;
@@ -486,17 +549,82 @@ float g_fps_value = 0.0f;
 float g_ms_value = 0.0f;
 uint64_t g_tsc_freq_cached = 0;
 
+void load_ps5_ini_once_locked() {
+    if (g_ini_synced) return;
+    g_ini_synced = true;
+    char path[300];
+    std::snprintf(path, sizeof(path), "%s/bayo3.ini", port_ps5_data_root());
+    if (FILE *f = std::fopen(path, "rb")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            char key[64] = {0}, val[128] = {0};
+            if (std::sscanf(line, " %63[^= \t] = %127s", key, val) != 2) continue;
+            if (std::strcmp(key, "fps_hud") == 0) {
+                g_hud_enabled = (std::atoi(val) != 0);
+            } else if (std::strcmp(key, "audio_volume") == 0) {
+                int v = std::atoi(val);
+                for (int i = 0; i < 5; ++i) {
+                    if (kVolSteps[i] == v) {
+                        g_vol_idx = i;
+                        g_ps5_audio_volume_pct.store(v, std::memory_order_release);
+                        break;
+                    }
+                }
+            } else if (std::strcmp(key, "render_res") == 0) {
+                for (int i = 0; i < kResCount; ++i) {
+                    if (std::strcmp(kResOpts[i].value, val) == 0) {
+                        g_res_idx = i;
+                        g_ps5_render_scale.store(kResOpts[i].scale, std::memory_order_release);
+                        break;
+                    }
+                }
+            } else if (std::strcmp(key, "language") == 0) {
+                for (int i = 0; i < kLangCount; ++i) {
+                    if (std::strcmp(kLangOpts[i].code, val) == 0) {
+                        g_lang_idx = i;
+                        break;
+                    }
+                }
+            } else if (std::strcmp(key, "swap_confirm") == 0) {
+                g_ps5_swap_confirm.store(std::atoi(val) != 0, std::memory_order_release);
+            }
+        }
+        std::fclose(f);
+    }
+    /* Also check language.txt if present */
+    std::snprintf(path, sizeof(path), "%s/language.txt", port_ps5_data_root());
+    if (FILE *lf = std::fopen(path, "rb")) {
+        char lbuf[64] = {0};
+        if (std::fscanf(lf, " %63s", lbuf) == 1) {
+            for (int i = 0; i < kLangCount; ++i) {
+                if (std::strcmp(kLangOpts[i].code, lbuf) == 0) {
+                    g_lang_idx = i;
+                    break;
+                }
+            }
+        }
+        std::fclose(lf);
+    }
+}
+
 void save_ps5_ini_locked() {
     char path[300];
     std::snprintf(path, sizeof(path), "%s/bayo3.ini", port_ps5_data_root());
-    FILE *f = std::fopen(path, "wb");
-    if (!f) return;
-    std::fprintf(f, "# Bayonetta 3 PS5 (PPSA99204) settings\n");
-    std::fprintf(f, "fps_hud = %d\n", g_hud_enabled ? 1 : 0);
-    std::fprintf(f, "audio_volume = %d\n", kVolSteps[g_vol_idx]);
-    std::fprintf(f, "render_scale = %.2f\n", kScaleSteps[g_scale_idx]);
-    std::fprintf(f, "swap_confirm = %d\n", g_ps5_swap_confirm.load() ? 1 : 0);
-    std::fclose(f);
+    if (FILE *f = std::fopen(path, "wb")) {
+        std::fprintf(f, "# Bayonetta 3 PS5 (PPSA99204) settings\n");
+        std::fprintf(f, "fps_hud = %d\n", g_hud_enabled ? 1 : 0);
+        std::fprintf(f, "audio_volume = %d\n", kVolSteps[g_vol_idx]);
+        std::fprintf(f, "render_res = %s\n", kResOpts[g_res_idx].value);
+        std::fprintf(f, "language = %s\n", kLangOpts[g_lang_idx].code);
+        std::fprintf(f, "swap_confirm = %d\n", g_ps5_swap_confirm.load() ? 1 : 0);
+        std::fclose(f);
+    }
+    /* Write <data_root>/language.txt so upstream desired_language() picks it up immediately on boot */
+    std::snprintf(path, sizeof(path), "%s/language.txt", port_ps5_data_root());
+    if (FILE *lf = std::fopen(path, "wb")) {
+        std::fprintf(lf, "%s\n", kLangOpts[g_lang_idx].code);
+        std::fclose(lf);
+    }
 }
 
 void render_hud_locked() {
@@ -560,8 +688,9 @@ void render_hud_locked() {
 }
 
 void render_menu_locked() {
+    load_ps5_ini_once_locked();
     constexpr uint32_t W = 680;
-    constexpr uint32_t H = 532;
+    constexpr uint32_t H = 580;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
@@ -657,7 +786,8 @@ void render_menu_locked() {
     const char *labels[kMenuRows] = {
         "FPS HUD",
         "AUDIO VOLUME",
-        "RENDER SCALE",
+        "RESOLUTION",
+        "LANGUAGE",
         "CONFIRM BUTTON",
         "SAVE & RESUME",
         "EXIT TO PS5 HOME",
@@ -666,8 +796,8 @@ void render_menu_locked() {
     for (int i = 0; i < kMenuRows; ++i) {
         const int ry = 172 + i * 48;
         const bool sel = (i == g_selected_row);
-        const bool is_exit = (i == 5);
-        const bool is_save = (i == 4);
+        const bool is_exit = (i == 6);
+        const bool is_save = (i == 5);
 
         if (sel) {
             Rgba row_l = is_exit ? Rgba{0x4b, 0x10, 0x2a, 0xd8} : Rgba{0x3c, 0x17, 0x66, 0xdc};
@@ -723,22 +853,30 @@ void render_menu_locked() {
             draw_text(g_rgba, W, H, static_cast<int>(bar_x + bar_w + 14.0f), ry + 13, 2, vtxt,
                       sel ? kGoldBright : kLavender, 2, false);
         } else if (i == 2) {
-            /* Render Scale Segmented 4-Step Meter + Percentage */
-            const int pct = static_cast<int>(kScaleSteps[g_scale_idx] * 100.0f + 0.5f);
-            const int active_segs = 4 - g_scale_idx; /* 100%=4, 85%=3, 75%=2, 67%=1 */
+            /* Resolution 4-Step Meter (1440P / 1080P / 900P / 720P) */
+            const int active_segs = kResCount - g_res_idx;
             const float bar_x = ctrl_x;
             for (int s = 0; s < 4; ++s) {
                 bool lit = (s < active_segs);
-                draw_round_pill(g_rgba, W, H, bar_x + s * 35.0f, static_cast<float>(ry + 14), 29.0f, 12.0f, 5.0f,
+                draw_round_pill(g_rgba, W, H, bar_x + s * 32.0f, static_cast<float>(ry + 14), 26.0f, 12.0f, 5.0f,
                                 lit ? kVioletCore : Rgba{0x16, 0x0b, 0x28, 0xd0},
                                 lit ? kMagentaGlow : Rgba{0x1a, 0x0d, 0x2e, 0xd0},
                                 lit ? kGoldBright : kVioletDeep, 0.9f);
             }
-            char stxt[16];
-            std::snprintf(stxt, sizeof(stxt), "%3d%%", pct);
-            draw_text(g_rgba, W, H, static_cast<int>(bar_x + 150.0f), ry + 13, 2, stxt,
+            const char *rtxt = kResOpts[g_res_idx].label;
+            draw_text(g_rgba, W, H, static_cast<int>(bar_x + 138.0f), ry + 13, 2, rtxt,
                       sel ? kGoldBright : kLavender, 2, false);
         } else if (i == 3) {
+            /* Language Selector Pill (writes bayo3.ini + language.txt) */
+            char ltxt[32];
+            std::snprintf(ltxt, sizeof(ltxt), "< %s >", kLangOpts[g_lang_idx].label);
+            draw_round_pill(g_rgba, W, H, ctrl_x + 48.0f, static_cast<float>(ry + 8), 160.0f, 24.0f, 11.0f,
+                            {0x24, 0x10, 0x42, 0xd8}, {0x38, 0x18, 0x62, 0xd8},
+                            sel ? kGoldBright : kVioletCore, 1.0f);
+            int lw_t = measure_text(ltxt, 2, 1);
+            draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - lw_t) * 0.5f), ry + 13, 2, ltxt,
+                      sel ? kStarlight : kLavender, 1, false);
+        } else if (i == 4) {
             /* Confirm Button Pill */
             const bool swap = g_ps5_swap_confirm.load();
             const char *btxt = swap ? "CROSS (PS5)" : "CIRCLE (NX)";
@@ -748,7 +886,7 @@ void render_menu_locked() {
             int bw_t = measure_text(btxt, 2, 1);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 48.0f + (160.0f - bw_t) * 0.5f), ry + 13, 2, btxt,
                       sel ? kStarlight : kLavender, 1, false);
-        } else if (i == 4) {
+        } else if (i == 5) {
             /* Save & Resume Action Pill */
             draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
                             sel ? Rgba{0x6b, 0x4b, 0x18, 0xe8} : Rgba{0x22, 0x14, 0x35, 0xc0},
@@ -758,7 +896,7 @@ void render_menu_locked() {
             int aw = measure_text(atxt, 2, 2);
             draw_text(g_rgba, W, H, static_cast<int>(ctrl_x + 80.0f + (128.0f - aw) * 0.5f), ry + 13, 2, atxt,
                       sel ? kStarlight : kGoldBright, 2, false);
-        } else if (i == 5) {
+        } else if (i == 6) {
             /* Exit to PS5 Home Action Pill */
             draw_round_pill(g_rgba, W, H, ctrl_x + 80.0f, static_cast<float>(ry + 8), 128.0f, 24.0f, 11.0f,
                             sel ? Rgba{0x7a, 0x16, 0x3d, 0xe8} : Rgba{0x24, 0x0c, 0x1d, 0xc0},
@@ -771,15 +909,15 @@ void render_menu_locked() {
         }
     }
 
-    /* 4. Subtle Footer Bar + Discreet Bottom-Right Port Signature (2x TV-legible) */
+    /* 4. Subtle Footer Bar + 1/3-smaller Discreet Bottom-Right Port Signature */
     draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, H - 62, false);
 
-    draw_text(g_rgba, W, H, 48, H - 48, 2, "L1+R1+OPT / L3+R3  D-PAD  O/X", kLavender, 1, true);
+    draw_text_f(g_rgba, W, H, 48, H - 46, 1.4f, "L1+R1+OPT / L3+R3  D-PAD  O/X", kLavender, 2, true);
 
-    /* Discreet but TV-legible signature tucked in bottom-right corner */
+    /* Discreet signature ~1/3 smaller than 2x (1.4x = 7x10px) tucked in bottom-right corner */
     const char *sig = "GITHUB.COM/CLOUDINY";
-    int sig_w = measure_text(sig, 2, 1);
-    draw_text(g_rgba, W, H, static_cast<int>(W) - 48 - sig_w, H - 48, 2, sig, kMutedSig, 1, true);
+    int sig_w = measure_text_f(sig, 1.4f, 2);
+    draw_text_f(g_rgba, W, H, static_cast<int>(W) - 48 - sig_w, H - 46, 1.4f, sig, kMutedSig, 2, true);
 
     ++g_ui_version;
 }
@@ -830,16 +968,20 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                 dirty = true;
                 break;
             case 2:
-                g_scale_idx = (g_scale_idx + (dir > 0 ? 1 : 3)) % 4;
-                g_ps5_render_scale.store(kScaleSteps[g_scale_idx], std::memory_order_release);
+                g_res_idx = (g_res_idx + (dir > 0 ? 1 : (kResCount - 1))) % kResCount;
+                g_ps5_render_scale.store(kResOpts[g_res_idx].scale, std::memory_order_release);
                 dirty = true;
                 break;
             case 3:
+                g_lang_idx = (g_lang_idx + (dir > 0 ? 1 : (kLangCount - 1))) % kLangCount;
+                dirty = true;
+                break;
+            case 4:
                 g_ps5_swap_confirm.store(!g_ps5_swap_confirm.load(std::memory_order_relaxed),
                                          std::memory_order_release);
                 dirty = true;
                 break;
-            case 4:
+            case 5:
                 if (pressed & (kBtnCross | kBtnCircle)) {
                     save_ps5_ini_locked();
                     g_menu_open = false;
@@ -847,7 +989,7 @@ bool ps5_hud_process_pad(uint32_t buttons) {
                     return true;
                 }
                 break;
-            case 5:
+            case 6:
                 if (pressed & (kBtnCross | kBtnCircle)) {
                     save_ps5_ini_locked();
                     log_line("[bayo3-ps5] Exit to PS5 Home selected from Umbran Menu");

@@ -805,11 +805,19 @@ bool headless() {
 
 bool audio_open(AudioDone done) {
     g_audio_done_cb = done;
-    sceAudioOutInit();
-    int32_t uid = 0xFF;
-    if (sceUserServiceGetInitialUser(&uid) < 0) uid = 0xFF;
-    /* param=1 -> stereo s16 48 kHz, 256-frame grain */
-    g_audio_handle = sceAudioOutOpen(uid, 0, 0, kAudioGrainFrames, 48000u, 1u);
+    (void)sceAudioOutInit();
+    /* On PS5, SCE_AUDIO_OUT_PORT_TYPE_MAIN (type 0) requires user_id = 0xFF (SCE_USER_SERVICE_USER_ID_SYSTEM). */
+    g_audio_handle = sceAudioOutOpen(0xFF, 0, 0, kAudioGrainFrames, 48000u, 1u);
+    if (g_audio_handle < 0) {
+        (void)sceUserServiceInitialize(nullptr);
+        int32_t uid = 0xFF;
+        if (sceUserServiceGetInitialUser(&uid) >= 0) {
+            g_audio_handle = sceAudioOutOpen(uid, 0, 0, kAudioGrainFrames, 48000u, 1u);
+        }
+    }
+    char abuf[128];
+    std::snprintf(abuf, sizeof(abuf), "[bayo3-ps5] audio_open: sceAudioOutOpen handle=%d", g_audio_handle);
+    boot_log_write(abuf);
     if (g_audio_handle < 0) {
         return false;
     }
@@ -958,8 +966,11 @@ int main(int /*argc*/, char ** /*argv*/) {
     setenv("NX_ASTC_BEHIND", "1", 0);
     setenv("NX_ASTC_CACHE_MB", "256", 0);
     setenv("NX_TEX_PREP_MB", "256", 0);
-    /* Native 1080p + 16x AF + highest model LOD on PS5 RDNA 2 GPU (fence wait < 1 ms) */
-    setenv("NX_RENDER_RES", "1920x1080", 0);
+    /* Native 1440p + AMD FSR 1.0 (EASU + RCAS) + 16x AF + highest model LOD on PS5 RDNA 2 GPU */
+    std::string saved_res = nx::plat::setting("render_res");
+    setenv("NX_RENDER_RES", saved_res.empty() ? "2560x1440" : saved_res.c_str(), 0);
+    setenv("NX_FSR", "1", 0);
+    setenv("NX_FSR_SHARP", "0.2", 0);
     setenv("NX_ANISO", "16", 0);
     setenv("NX_MODEL_LOD", "highest", 0);
 
