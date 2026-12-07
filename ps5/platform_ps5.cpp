@@ -952,9 +952,16 @@ int main(int /*argc*/, char ** /*argv*/) {
     /* Golden Rule §16.4: disable multi-threaded background RADV pipeline prewarm workers on PS5 */
     setenv("NX_PIPE_PREWARM", "0", 0);
     setenv("NX_PIPE_THREADS", "0", 0);
-    /* Avoid busy-spin copy-behind / excessive copy helper threads starving PS5's 7 app cores */
-    setenv("NX_COPY_BEHIND", "0", 0);
-    setenv("NX_COPY_THREADS", "2", 0);
+    /* Offload 38-40 MB/frame combat uploads, write-backs, and ASTC decodes off the replay thread */
+    setenv("NX_COPY_BEHIND", "2", 0);
+    setenv("NX_COPY_THREADS", "4", 0);
+    setenv("NX_ASTC_BEHIND", "1", 0);
+    setenv("NX_ASTC_CACHE_MB", "256", 0);
+    setenv("NX_TEX_PREP_MB", "256", 0);
+    /* Native 1080p + 16x AF + highest model LOD on PS5 RDNA 2 GPU (fence wait < 1 ms) */
+    setenv("NX_RENDER_RES", "1920x1080", 0);
+    setenv("NX_ANISO", "16", 0);
+    setenv("NX_MODEL_LOD", "highest", 0);
 
     /* Enable full nx::log() -> bayo3_boot.log streaming when verbose.flag or BAYO3_VERBOSE=1 is set */
     std::string flag_path = std::string(port_ps5_data_root()) + "/verbose.flag";

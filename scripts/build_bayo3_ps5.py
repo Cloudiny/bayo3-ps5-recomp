@@ -335,7 +335,7 @@ def generate_ninja_build(
         exceptions_rtti=True,
         extra_defs=("-DBAYO3_PS5_FULL_MAIN=1", "-DNX_MOVIE_VTABLE=1"),
     )
-    gen_flags = build_cxx_flags(sdk_root, stage_inc, opt="-Os", exceptions_rtti=False)
+    gen_flags = build_cxx_flags(sdk_root, stage_inc, opt="-O2", exceptions_rtti=False)
     gen_eh_flags = [
         f for f in gen_flags
         if f not in ("-fno-exceptions", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables")
