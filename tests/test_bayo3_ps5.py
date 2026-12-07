@@ -257,3 +257,43 @@ def test_ps5_throughput_defaults_and_live_fps_mode() -> None:
     pop_pos = drain_section.find("g_audio_q.pop_front();")
     mute_pos = drain_section.find("if (g_audio_paused.load")
     assert 0 < pop_pos < mute_pos, "audio_drain_thread must drain g_audio_q before zeroing grain while paused"
+
+
+def test_default_ps_prompts_mod_config_and_fault_tolerance(tmp_path, monkeypatch):
+    from builder import DEFAULT_PS_PROMPTS_MOD
+    from builder import gamebanana as gb
+
+    assert isinstance(DEFAULT_PS_PROMPTS_MOD, dict)
+    assert DEFAULT_PS_PROMPTS_MOD["mod_id"] == 409185
+    assert DEFAULT_PS_PROMPTS_MOD["file_id"] == 883448
+    assert DEFAULT_PS_PROMPTS_MOD["mod_name"] == "Bayo3_DS4_Prompts"
+
+    # Unconfigured returns None
+    assert gb.ensure_default_ps_prompts_mod(tmp_path / "mods", spec=None) is None
+
+    # Cached mod returns immediately without touching the network
+    cached = tmp_path / "mods" / "Bayo3_DS4_Prompts" / "romfs"
+    cached.mkdir(parents=True)
+    (cached / "ui_000.pkz").write_bytes(b"pkzl")
+    monkeypatch.setattr(
+        gb,
+        "download_and_stage_mod",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not download when cached")),
+    )
+    res = gb.ensure_default_ps_prompts_mod(tmp_path / "mods", spec=DEFAULT_PS_PROMPTS_MOD)
+    assert res == tmp_path / "mods" / "Bayo3_DS4_Prompts"
+
+    # Offline / network failure returns None cleanly and never fails the build
+    msgs: list[str] = []
+    monkeypatch.setattr(
+        gb,
+        "download_and_stage_mod",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("offline")),
+    )
+    res_fail = gb.ensure_default_ps_prompts_mod(
+        tmp_path / "empty_mods",
+        spec=DEFAULT_PS_PROMPTS_MOD,
+        progress_cb=lambda _p, m: msgs.append(m),
+    )
+    assert res_fail is None
+    assert any("skipped" in m.lower() for m in msgs)

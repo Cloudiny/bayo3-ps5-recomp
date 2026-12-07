@@ -21,5 +21,14 @@
   "default_res": "2560x1440",
   "default_fps_cap": 60,
   "default_hud_pos": "top_right",
-  "supports_framegen": false
+  "supports_framegen": false,
+  "default_ps_prompts_mod": {
+    "mod_id": 409185,
+    "file_id": 883448,
+    "filename": "bayo3_ds4.7z",
+    "download_url": "https://gamebanana.com/dl/883448",
+    "md5": "ee630e4a4cd6e3668a4701106e0231a8",
+    "mod_name": "Bayo3_DS4_Prompts",
+    "author": "Timo654"
+  }
 }

@@ -20,6 +20,7 @@ from builder import (
     DATA_SLUG,
     DEFAULT_FPS_CAP,
     DEFAULT_HUD_POS,
+    DEFAULT_PS_PROMPTS_MOD,
     DEFAULT_RES,
     ENV_PREFIX,
     INI_NAME,
@@ -45,8 +46,10 @@ from builder.ftp_deploy import (
     normalize_storage_root,
     prompts_dir_name_for_layout,
     storage_paths,
+    upload_mod_folder,
 )
 from builder.game_source import resolve_game_source
+from builder.gamebanana import ensure_default_ps_prompts_mod
 
 UPSTREAM_ROOT = PROJECT_ROOT / "third_party" / UPSTREAM_REPO_NAME
 SDK_DIR = PROJECT_ROOT / "third_party" / "ps5-sdk"
@@ -573,6 +576,13 @@ def run_build_pipeline(
             progress_cb=log_cb,
         )
 
+    if include_prompts and DEFAULT_PS_PROMPTS_MOD is not None:
+        ensure_default_ps_prompts_mod(
+            title_dir / "mods",
+            spec=DEFAULT_PS_PROMPTS_MOD,
+            progress_cb=lambda _pct, msg: _log(msg),
+        )
+
     return title_dir / "eboot.bin"
 
 
@@ -732,6 +742,20 @@ def main(argv: list[str] | None = None) -> int:
             f"{t['deploy_done']}: dry_run={result.dry_run}, "
             f"uploaded={len(result.uploaded)}, skipped={len(result.skipped)}"
         )
+        if args.include_prompts and DEFAULT_PS_PROMPTS_MOD is not None and not args.dry_run and args.deploy_ftp:
+            prompts_mod_dir = title_dir / "mods" / str(DEFAULT_PS_PROMPTS_MOD.get("mod_name") or "")
+            if (prompts_mod_dir / "romfs").is_dir():
+                try:
+                    upload_mod_folder(
+                        args.deploy_ftp,
+                        prompts_mod_dir,
+                        mod_name=prompts_mod_dir.name,
+                        port=args.port,
+                        storage_root=args.storage,
+                        progress_cb=print,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[warn] Optional PlayStation button prompts FTP upload skipped: {exc}")
 
     if not ran_action:
         print(t["no_action"], file=sys.stderr)

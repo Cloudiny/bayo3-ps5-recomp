@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import os
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from builder import APP_NAME, GAMEBANANA_GAME_ID, __version__
+from builder import APP_NAME, DEFAULT_PS_PROMPTS_MOD, GAMEBANANA_GAME_ID, __version__
 
 GB_API_ROOT = "https://gamebanana.com/apiv11"
 DEFAULT_GAMEBANANA_GAME_ID = GAMEBANANA_GAME_ID or 17404
@@ -724,6 +725,17 @@ def download_and_stage_mod(
                         pct = 15 + min(50, int(downloaded * 50 / total))
                         emit(pct, f"[mods] Downloading {safe_fname} ({downloaded / (1024**2):.1f} MiB)...")
 
+        if mod_file.md5:
+            h = hashlib.md5()
+            with archive_path.open("rb") as fp:
+                for blk in iter(lambda: fp.read(256 * 1024), b""):
+                    h.update(blk)
+            got_md5 = h.hexdigest().lower()
+            if got_md5 != mod_file.md5.strip().lower():
+                raise ValueError(
+                    f"MD5 mismatch for {safe_fname}: expected {mod_file.md5.strip().lower()}, got {got_md5}"
+                )
+
         emit(70, f"[mods] Validating and unpacking {safe_fname} ...")
         unpack_dir = td_path / "unpacked"
         _extract_archive(archive_path, unpack_dir)
@@ -740,3 +752,56 @@ def download_and_stage_mod(
                 "game_id": DEFAULT_GAMEBANANA_GAME_ID,
             },
         )
+
+
+def ensure_default_ps_prompts_mod(
+    dest_mods_dir: Path,
+    *,
+    spec: dict[str, Any] | None = DEFAULT_PS_PROMPTS_MOD,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> Path | None:
+    """Best-effort download & stage of the configured GameBanana PlayStation prompts mod.
+
+    Returns the staged mod directory on success (or if already cached), or ``None`` if
+    unconfigured or if downloading/unpacking fails (never fails the parent build).
+    """
+    if not isinstance(spec, dict):
+        return None
+    download_url = str(spec.get("download_url") or "").strip()
+    mod_name = str(spec.get("mod_name") or "").strip()
+    if not download_url or not mod_name:
+        return None
+
+    emit = progress_cb or (lambda _p, _m: None)
+    dest_mods_dir = Path(dest_mods_dir)
+    slug = _sanitize_mod_slug(mod_name)
+    cached_dir = dest_mods_dir / slug
+    cached_romfs = cached_dir / "romfs"
+    if cached_romfs.is_dir() and any(cached_romfs.rglob("*")):
+        emit(90, f"[mods] PlayStation button prompts already staged -> {cached_dir}")
+        return cached_dir
+
+    gf = GameBananaFile(
+        file_id=int(spec.get("file_id") or 0),
+        filename=str(spec.get("filename") or f"{slug}.zip"),
+        filesize=int(spec.get("filesize") or 0),
+        download_url=download_url,
+        description=f"PlayStation button prompts ({spec.get('author') or 'GameBanana'})",
+        md5=str(spec.get("md5") or ""),
+    )
+    mod_id = int(spec.get("mod_id") or 0)
+    author = str(spec.get("author") or "GameBanana")
+    emit(80, f"[mods] Fetching optional PlayStation button prompts (GameBanana #{mod_id} by {author})...")
+    try:
+        staged = download_and_stage_mod(
+            gf,
+            dest_mods_dir,
+            mod_name=mod_name,
+            mod_id=mod_id,
+            progress_cb=emit,
+        )
+        emit(92, f"[mods] PlayStation button prompts ready -> {staged}")
+        return staged
+    except Exception as exc:  # noqa: BLE001
+        emit(92, f"[warn] Optional PlayStation button prompts skipped (build unaffected): {exc}")
+        return None

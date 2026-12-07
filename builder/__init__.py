@@ -37,6 +37,7 @@ DEFAULT_PORT_CONFIG: dict[str, Any] = {
     "default_fps_cap": 60,
     "default_hud_pos": "top_right",
     "supports_framegen": False,
+    "default_ps_prompts_mod": None,
 }
 
 
@@ -83,6 +84,11 @@ DEFAULT_RES: str = str(PORT_CONFIG.get("default_res", "2560x1440"))
 DEFAULT_FPS_CAP: int = int(PORT_CONFIG.get("default_fps_cap", 60))
 DEFAULT_HUD_POS: str = str(PORT_CONFIG.get("default_hud_pos", "top_right"))
 SUPPORTS_FRAMEGEN: bool = bool(PORT_CONFIG.get("supports_framegen", False))
+DEFAULT_PS_PROMPTS_MOD: dict[str, Any] | None = (
+    dict(PORT_CONFIG["default_ps_prompts_mod"])
+    if isinstance(PORT_CONFIG.get("default_ps_prompts_mod"), dict)
+    else None
+)
 __version__ = str(PORT_CONFIG.get("version") or __version__)
 
 REMOTE_TITLE_ROOT = f"/data/homebrew/{TITLE_ID}"
@@ -105,6 +111,7 @@ __all__ = [
     "DEFAULT_FPS_CAP",
     "DEFAULT_HUD_POS",
     "DEFAULT_PORT_CONFIG",
+    "DEFAULT_PS_PROMPTS_MOD",
     "DEFAULT_RES",
     "DISPLAY_TITLE",
     "ENV_PREFIX",

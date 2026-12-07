@@ -21,6 +21,7 @@ from builder import (
     DATA_SLUG,
     DEFAULT_FPS_CAP,
     DEFAULT_HUD_POS,
+    DEFAULT_PS_PROMPTS_MOD,
     DEFAULT_RES,
     GAMEBANANA_GAME_ID,
     GITHUB_REPO,
@@ -64,6 +65,7 @@ from builder.gamebanana import (
     GameBananaPage,
     IncompatibleModError,
     download_and_stage_mod,
+    ensure_default_ps_prompts_mod,
     fetch_categories,
     fetch_image_bytes,
     fetch_mod_detail,
@@ -392,6 +394,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "lbl_hud_pos": "FPS HUD Corner",
         "chk_pretranslate": "Include offline SPIR-V shader cache (results.tsv + *.spv)",
         "chk_ffpkg": f"Package as All-in-One UFS2 .ffpkg for ShadowMountPlus ({TITLE_ID}.ffpkg — Recommended)",
+        "chk_ps_prompts": "Auto-install PlayStation button prompts from GameBanana (optional — skips safely if offline)",
         # Page 2: Layout & Art
         "p2_eyebrow": "VISUAL IDENTITY & FOLDER LAYOUT",
         "p2_title": "PS5 Layout & Cover Art",
@@ -503,6 +506,7 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "lbl_hud_pos": "Posición HUD FPS",
         "chk_pretranslate": "Incluir caché offline SPIR-V (results.tsv + *.spv)",
         "chk_ffpkg": f"Empaquetar como .ffpkg UFS2 Todo-en-Uno para ShadowMountPlus ({TITLE_ID}.ffpkg — Recomendado)",
+        "chk_ps_prompts": "Instalar botones de PlayStation desde GameBanana automáticamente (opcional — se omite sin internet)",
         # Page 2
         "p2_eyebrow": "IDENTIDAD VISUAL Y ESTRUCTURA",
         "p2_title": "Layout PS5 y Arte de Portada",
@@ -1479,12 +1483,16 @@ def _build_qt_classes() -> Any:
             self.chk_ffpkg = QCheckBox()
             self.chk_ffpkg.setChecked(True)
             self.chk_ffpkg.toggled.connect(lambda _v: self._refresh_tree())
+            self.chk_ps_prompts = QCheckBox()
+            self.chk_ps_prompts.setChecked(DEFAULT_PS_PROMPTS_MOD is not None)
+            self.chk_ps_prompts.setVisible(DEFAULT_PS_PROMPTS_MOD is not None)
 
             c2_lay.addWidget(self.c2_title)
             c2_lay.addWidget(self.c2_hint)
             c2_lay.addLayout(grid)
             c2_lay.addWidget(self.chk_pretranslate)
             c2_lay.addWidget(self.chk_ffpkg)
+            c2_lay.addWidget(self.chk_ps_prompts)
             lay.addWidget(c2)
             lay.addStretch(1)
             return self._wrap_scroll(page)
@@ -1937,6 +1945,7 @@ def _build_qt_classes() -> Any:
                 self.hud_pos_combo.setItemText(i, HUD_POS_LABELS[self._lang].get(val, val))
             self.chk_pretranslate.setText(t["chk_pretranslate"])
             self.chk_ffpkg.setText(t["chk_ffpkg"])
+            self.chk_ps_prompts.setText(t["chk_ps_prompts"])
 
             # Page 2
             self.p2_eyebrow.setText(t["p2_eyebrow"])
@@ -2756,6 +2765,7 @@ def _build_qt_classes() -> Any:
             hud_pos = DEFAULT_HUD_POS if hud_val == "off" else hud_val
             use_ffpkg = self.chk_ffpkg.isChecked()
             include_shaders = self.chk_pretranslate.isChecked()
+            include_prompts = self.chk_ps_prompts.isChecked() and DEFAULT_PS_PROMPTS_MOD is not None
             self._set_busy(True, label="PS5 Build...")
 
             def _do_build(emit: Callable[[int, str], None]) -> Any:
@@ -2790,6 +2800,8 @@ def _build_qt_classes() -> Any:
                             fps_hud_pos=hud_pos,
                         )
                         ffpkg_out = Path(out) if use_ffpkg else None
+                        if include_prompts:
+                            ensure_default_ps_prompts_mod(title_dir / "mods", progress_cb=emit)
                     except ImportError as exc:
                         raise RuntimeError(f"WSL backend unavailable on Windows: {exc}") from exc
                 else:
@@ -2803,6 +2815,7 @@ def _build_qt_classes() -> Any:
                         fps_hud=fps_hud,
                         fps_hud_pos=hud_pos,
                         storage_root=self._storage_root,
+                        include_prompts=include_prompts,
                         include_shaders=include_shaders,
                         artwork_options=artwork_opts,
                         build_ffpkg_out=ffpkg_target,
@@ -2833,6 +2846,21 @@ def _build_qt_classes() -> Any:
                             dry_run=self.chk_dry_run.isChecked(),
                             progress_cb=lambda m: emit(95, m),
                         )
+                    if include_prompts and DEFAULT_PS_PROMPTS_MOD is not None and not self.chk_dry_run.isChecked():
+                        prompts_mod_dir = title_dir / "mods" / str(DEFAULT_PS_PROMPTS_MOD.get("mod_name") or "")
+                        if (prompts_mod_dir / "romfs").is_dir():
+                            try:
+                                emit(97, f"[ftp] Uploading optional PlayStation prompts ({prompts_mod_dir.name})...")
+                                upload_mod_folder(
+                                    self.ip_edit.text().strip(),
+                                    prompts_mod_dir,
+                                    mod_name=prompts_mod_dir.name,
+                                    port=int(self.port_spin.value()),
+                                    storage_root=self._storage_root,
+                                    progress_cb=lambda m: emit(98, m),
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                emit(98, f"[warn] Optional PlayStation button prompts FTP upload skipped: {exc}")
                 emit(100, "[ok] Pipeline complete!")
                 return ffpkg_out or (title_dir / "eboot.bin")
 
