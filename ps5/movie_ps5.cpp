@@ -123,7 +123,64 @@ class WebmDemuxer {
     bool is_vp9 = false;
     uint64_t first_cluster_off = 0;
 
+    WebmDemuxer() = default;
     ~WebmDemuxer() { close(); }
+
+    WebmDemuxer(const WebmDemuxer &) = delete;
+    WebmDemuxer &operator=(const WebmDemuxer &) = delete;
+
+    WebmDemuxer(WebmDemuxer &&o) noexcept
+        : timecode_scale_ns(o.timecode_scale_ns),
+          video_track_num(o.video_track_num),
+          width(o.width),
+          height(o.height),
+          fps(o.fps),
+          is_vp8(o.is_vp8),
+          is_vp9(o.is_vp9),
+          first_cluster_off(o.first_cluster_off),
+          fp_(o.fp_),
+          file_size_(o.file_size_),
+          pos_(o.pos_),
+          buf_off_(o.buf_off_),
+          buf_len_(o.buf_len_),
+          buf_(std::move(o.buf_)),
+          cluster_tc_(o.cluster_tc_),
+          cluster_end_(o.cluster_end_),
+          pending_frames_(std::move(o.pending_frames_)) {
+        o.fp_ = nullptr;
+        o.file_size_ = 0;
+        o.pos_ = 0;
+        o.buf_off_ = 0;
+        o.buf_len_ = 0;
+    }
+
+    WebmDemuxer &operator=(WebmDemuxer &&o) noexcept {
+        if (this == &o) return *this;
+        close();
+        timecode_scale_ns = o.timecode_scale_ns;
+        video_track_num = o.video_track_num;
+        width = o.width;
+        height = o.height;
+        fps = o.fps;
+        is_vp8 = o.is_vp8;
+        is_vp9 = o.is_vp9;
+        first_cluster_off = o.first_cluster_off;
+        fp_ = o.fp_;
+        file_size_ = o.file_size_;
+        pos_ = o.pos_;
+        buf_off_ = o.buf_off_;
+        buf_len_ = o.buf_len_;
+        buf_ = std::move(o.buf_);
+        cluster_tc_ = o.cluster_tc_;
+        cluster_end_ = o.cluster_end_;
+        pending_frames_ = std::move(o.pending_frames_);
+        o.fp_ = nullptr;
+        o.file_size_ = 0;
+        o.pos_ = 0;
+        o.buf_off_ = 0;
+        o.buf_len_ = 0;
+        return *this;
+    }
 
     void close() {
         if (fp_) {

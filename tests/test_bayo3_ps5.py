@@ -159,3 +159,19 @@ def test_kraken_worker_script_present_and_parseable() -> None:
     worker = PROJECT_ROOT / "scripts" / "bayo3_kraken_worker.py"
     assert worker.is_file()
     compile(worker.read_text(encoding="utf-8"), str(worker), "exec")
+
+
+def test_movie_ps5_rule_of_five_and_single_threaded_vp9() -> None:
+    src = (PROJECT_ROOT / "ps5" / "movie_ps5.cpp").read_text(encoding="utf-8")
+    # Rule of Five: prevent double-fclose(fp_) when WebmDemuxer is moved into Ps5WebmStream
+    assert "WebmDemuxer(const WebmDemuxer &) = delete;" in src
+    assert "WebmDemuxer(WebmDemuxer &&o) noexcept" in src
+    assert "o.fp_ = nullptr;" in src
+    # Single-threaded VP9 decode avoids libavcodec pthread_frame crashes on PS5
+    assert 'av_opt_set_int(avctx, "threads", 1, 0)' in src
+    assert 'av_opt_set(avctx, "thread_type", "slice", 0)' in src
+
+
+def test_hud_menu_has_cloudiny_github_credit() -> None:
+    src = (PROJECT_ROOT / "ps5" / "hud_menu_ps5.cpp").read_text(encoding="utf-8")
+    assert "GITHUB.COM/CLOUDINY" in src
