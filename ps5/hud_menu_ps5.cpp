@@ -561,7 +561,7 @@ void render_hud_locked() {
 
 void render_menu_locked() {
     constexpr uint32_t W = 680;
-    constexpr uint32_t H = 524;
+    constexpr uint32_t H = 532;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
@@ -771,15 +771,15 @@ void render_menu_locked() {
         }
     }
 
-    /* 4. Subtle Footer Bar + Discreet Bottom-Right Port Signature */
-    draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, H - 56, false);
+    /* 4. Subtle Footer Bar + Discreet Bottom-Right Port Signature (2x TV-legible) */
+    draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, H - 62, false);
 
-    draw_text(g_rgba, W, H, 44, H - 40, 1, "L1+R1+OPT / L3+R3: MENU   D-PAD: MOVE   O/X: SELECT", kLavender, 2, false);
+    draw_text(g_rgba, W, H, 48, H - 48, 2, "L1+R1+OPT / L3+R3  D-PAD  O/X", kLavender, 1, true);
 
-    /* Discreet subtle signature tucked in bottom-right corner */
+    /* Discreet but TV-legible signature tucked in bottom-right corner */
     const char *sig = "GITHUB.COM/CLOUDINY";
-    int sig_w = measure_text(sig, 1, 2);
-    draw_text(g_rgba, W, H, static_cast<int>(W) - 44 - sig_w, H - 40, 1, sig, kMutedSig, 2, false);
+    int sig_w = measure_text(sig, 2, 1);
+    draw_text(g_rgba, W, H, static_cast<int>(W) - 48 - sig_w, H - 48, 2, sig, kMutedSig, 1, true);
 
     ++g_ui_version;
 }
