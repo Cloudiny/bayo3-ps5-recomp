@@ -658,8 +658,9 @@ std::unique_ptr<Stream> open(const std::string &host_path, uint32_t want_w, uint
     const AVCodec *codec = d.is_vp9 ? &ff_vp9_decoder : &ff_vp8_decoder;
     AVCodecContext *avctx = avcodec_alloc_context3(codec);
     if (!avctx) return nullptr;
-    (void)av_opt_set_int(avctx, "threads", 4, 0);
-    (void)av_opt_set(avctx, "thread_type", "frame+slice", 0);
+    /* Single-threaded decode on movie.cpp's dedicated reader thread avoids libavcodec pthread_frame crashes on PS5 */
+    (void)av_opt_set_int(avctx, "threads", 1, 0);
+    (void)av_opt_set(avctx, "thread_type", "slice", 0);
     if (avcodec_open2(avctx, codec, nullptr) < 0) {
         avcodec_free_context(&avctx);
         return nullptr;

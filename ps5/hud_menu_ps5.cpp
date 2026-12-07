@@ -239,7 +239,7 @@ void render_hud_locked() {
 
 void render_menu_locked() {
     constexpr uint32_t W = 580;
-    constexpr uint32_t H = 390;
+    constexpr uint32_t H = 416;
     g_rgba.assign(static_cast<size_t>(W) * H * 4u, 0);
     g_rgba_w = W;
     g_rgba_h = H;
@@ -250,13 +250,14 @@ void render_menu_locked() {
     draw_border(g_rgba, W, H, 6, 6, W - 12, H - 12, 1, kGold);
 
     /* Header banner */
-    fill_rect(g_rgba, W, H, 8, 8, W - 16, 54, kBgPanel);
-    fill_rect(g_rgba, W, H, 8, 60, W - 16, 2, kVioletDim);
-    draw_text(g_rgba, W, H, 26, 20, 3, "BAYONETTA 3  PS5", kGold);
+    fill_rect(g_rgba, W, H, 8, 8, W - 16, 66, kBgPanel);
+    fill_rect(g_rgba, W, H, 8, 72, W - 16, 2, kVioletDim);
+    draw_text(g_rgba, W, H, 26, 16, 3, "BAYONETTA 3  PS5", kGold);
+    draw_text(g_rgba, W, H, 26, 48, 2, "PORT BY GITHUB.COM/CLOUDINY", kViolet);
 
     char perf[48];
     std::snprintf(perf, sizeof(perf), "%.1f FPS", g_fps_value);
-    draw_text(g_rgba, W, H, W - 135, 27, 2, perf, kViolet);
+    draw_text(g_rgba, W, H, W - 135, 22, 2, perf, kGold);
 
     const char *labels[kMenuRows] = {
         "FPS HUD",
@@ -280,7 +281,7 @@ void render_menu_locked() {
     std::snprintf(vals[5], sizeof(vals[5]), "CLEAN EXIT");
 
     for (int i = 0; i < kMenuRows; ++i) {
-        int ry = 78 + i * 44;
+        int ry = 88 + i * 44;
         bool sel = (i == g_selected_row);
         if (sel) {
             fill_rect(g_rgba, W, H, 18, ry, W - 36, 38, kBgRowSel);
