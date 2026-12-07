@@ -510,13 +510,13 @@ struct ResOpt {
     float scale;
 };
 constexpr ResOpt kResOpts[] = {
-    {"1080P", "1920x1080", 1.00f},
-    {"1440P", "2560x1440", 1.33f},
-    {"900P", "1600x900", 0.83f},
-    {"720P", "1280x720", 0.67f},
+    {"1440P", "2560x1440", 1.33f}, /* 4 bars */
+    {"1080P", "1920x1080", 1.00f}, /* 3 bars */
+    {"900P", "1600x900", 0.83f},   /* 2 bars */
+    {"720P", "1280x720", 0.67f},   /* 1 bar */
 };
 constexpr int kResCount = 4;
-int g_res_idx = 0;
+int g_res_idx = 1; /* default 1080P (3 bars) */
 
 struct LangOpt {
     const char *label;
@@ -787,8 +787,9 @@ void render_menu_locked() {
     /* Gold filigree header divider */
     draw_filigree_divider(g_rgba, W, H, 44, static_cast<int>(W) - 44, 158, true);
 
-    /* 3. Interactive Essential PS5 Option Rows */
-    const char *labels[kMenuRows] = {
+    /* 3. Interactive Essential PS5 Option Rows (localized EN / ES) */
+    const bool es_ui = (g_lang_idx == 0);
+    const char *labels_en[kMenuRows] = {
         "FPS HUD",
         "AUDIO VOLUME",
         "RESOLUTION",
@@ -798,6 +799,17 @@ void render_menu_locked() {
         "SAVE & RESUME",
         "EXIT TO PS5 HOME",
     };
+    const char *labels_es[kMenuRows] = {
+        "HUD DE FPS",
+        "VOLUMEN AUDIO",
+        "RESOLUCION",
+        "FRAME GEN",
+        "IDIOMA",
+        "BOTON ACEPTAR",
+        "GUARDAR Y SEGUIR",
+        "SALIR AL INICIO",
+    };
+    const char *const *labels = es_ui ? labels_es : labels_en;
 
     for (int i = 0; i < kMenuRows; ++i) {
         const int ry = 172 + i * 48;

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -325,12 +326,16 @@ void ensure_pad_open() {
     g_pad_handle = scePadOpen(uid, 0, 0, nullptr);
 }
 
-/* Lock-free 4096-frame stereo s16 AudioOut ring buffer (Golden Rule §2.6 & §13.B.7) */
-constexpr uint32_t kAudioRingFrames = 4096u;
+/* Hardware-paced AudioOut buffer FIFO (exact A/V sync: audio_queued() = buffer count, done_cb fires on completion) */
 constexpr uint32_t kAudioGrainFrames = 256u;
-int16_t g_audio_ring[kAudioRingFrames * 2u];
-std::atomic<uint32_t> g_audio_rd{0};
-std::atomic<uint32_t> g_audio_wr{0};
+struct Ps5AudioPacket {
+    std::vector<int16_t> pcm;
+    uint32_t frame_off = 0;
+    void *ctx = nullptr;
+};
+std::mutex g_audio_mtx;
+std::deque<Ps5AudioPacket> g_audio_q;
+std::atomic<uint32_t> g_audio_q_count{0};
 std::atomic<bool> g_audio_paused{false};
 std::atomic<bool> g_audio_running{false};
 AudioDone g_audio_done_cb = nullptr;
@@ -340,31 +345,45 @@ void *audio_drain_thread(void * /*arg*/) {
     scePthreadRename(pthread_self(), "bayo3_audio_ps5");
     scePthreadSetprio(pthread_self(), 600);
     int16_t grain[kAudioGrainFrames * 2u];
+    std::vector<void *> completed;
+    completed.reserve(4);
 
     while (g_audio_running.load(std::memory_order_acquire)) {
+        completed.clear();
         if (g_audio_paused.load(std::memory_order_relaxed)) {
             std::memset(grain, 0, sizeof(grain));
         } else {
-            uint32_t rd = g_audio_rd.load(std::memory_order_relaxed);
-            uint32_t wr = g_audio_wr.load(std::memory_order_acquire);
-            uint32_t avail = wr - rd;
-            uint32_t take = std::min(avail, kAudioGrainFrames);
             const int vol = g_ps5_audio_volume_pct.load(std::memory_order_relaxed);
-            for (uint32_t i = 0; i < take; ++i) {
-                uint32_t idx = (rd + i) & (kAudioRingFrames - 1u);
-                int32_t l = g_audio_ring[idx * 2u + 0u];
-                int32_t r = g_audio_ring[idx * 2u + 1u];
-                if (vol != 100) {
-                    l = (l * vol) / 100;
-                    r = (r * vol) / 100;
+            uint32_t filled = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_audio_mtx);
+                while (filled < kAudioGrainFrames && !g_audio_q.empty()) {
+                    Ps5AudioPacket &pkt = g_audio_q.front();
+                    uint32_t pkt_frames = static_cast<uint32_t>(pkt.pcm.size() / 2u);
+                    uint32_t rem = (pkt.frame_off < pkt_frames) ? (pkt_frames - pkt.frame_off) : 0u;
+                    uint32_t take = std::min(kAudioGrainFrames - filled, rem);
+                    for (uint32_t i = 0; i < take; ++i) {
+                        int32_t l = pkt.pcm[(pkt.frame_off + i) * 2u + 0u];
+                        int32_t r = pkt.pcm[(pkt.frame_off + i) * 2u + 1u];
+                        if (vol != 100) {
+                            l = (l * vol) / 100;
+                            r = (r * vol) / 100;
+                        }
+                        grain[(filled + i) * 2u + 0u] = static_cast<int16_t>(l);
+                        grain[(filled + i) * 2u + 1u] = static_cast<int16_t>(r);
+                    }
+                    pkt.frame_off += take;
+                    filled += take;
+                    if (pkt.frame_off >= pkt_frames) {
+                        completed.push_back(pkt.ctx);
+                        g_audio_q.pop_front();
+                    }
                 }
-                grain[i * 2u + 0u] = static_cast<int16_t>(l);
-                grain[i * 2u + 1u] = static_cast<int16_t>(r);
+                g_audio_q_count.store(static_cast<uint32_t>(g_audio_q.size()), std::memory_order_release);
             }
-            if (take < kAudioGrainFrames) {
-                std::memset(&grain[take * 2u], 0, (kAudioGrainFrames - take) * 2u * sizeof(int16_t));
+            if (filled < kAudioGrainFrames) {
+                std::memset(&grain[filled * 2u], 0, (kAudioGrainFrames - filled) * 2u * sizeof(int16_t));
             }
-            g_audio_rd.store(rd + take, std::memory_order_release);
         }
 
         if (g_audio_handle >= 0) {
@@ -374,6 +393,13 @@ void *audio_drain_thread(void * /*arg*/) {
             }
         } else {
             sceKernelUsleep(5333u);
+        }
+
+        /* Release completed buffers AFTER libSceAudioOut has accepted their final grain (exact 48 kHz A/V sync) */
+        if (g_audio_done_cb) {
+            for (void *ctx : completed) {
+                g_audio_done_cb(ctx);
+            }
         }
     }
     return nullptr;
@@ -852,27 +878,21 @@ bool audio_open(AudioDone done) {
 bool audio_submit(const void *data, size_t bytes, void *ctx) {
     if (g_audio_handle < 0 || !data || bytes < 4) return false;
     const auto *src = static_cast<const int16_t *>(data);
-    uint32_t frames = static_cast<uint32_t>(bytes / 4u);
-    uint32_t wr = g_audio_wr.load(std::memory_order_relaxed);
-    uint32_t rd = g_audio_rd.load(std::memory_order_acquire);
-    uint32_t free_frames = kAudioRingFrames - (wr - rd);
-    uint32_t put = std::min(frames, free_frames);
-    for (uint32_t i = 0; i < put; ++i) {
-        uint32_t idx = (wr + i) & (kAudioRingFrames - 1u);
-        g_audio_ring[idx * 2u + 0u] = src[i * 2u + 0u];
-        g_audio_ring[idx * 2u + 1u] = src[i * 2u + 1u];
-    }
-    g_audio_wr.store(wr + put, std::memory_order_release);
-    if (g_audio_done_cb) {
-        g_audio_done_cb(ctx);
+    size_t samples = (bytes / 4u) * 2u;
+    Ps5AudioPacket pkt;
+    pkt.pcm.assign(src, src + samples);
+    pkt.frame_off = 0;
+    pkt.ctx = ctx;
+    {
+        std::lock_guard<std::mutex> lk(g_audio_mtx);
+        g_audio_q.push_back(std::move(pkt));
+        g_audio_q_count.store(static_cast<uint32_t>(g_audio_q.size()), std::memory_order_release);
     }
     return true;
 }
 
 uint32_t audio_queued() {
-    uint32_t wr = g_audio_wr.load(std::memory_order_acquire);
-    uint32_t rd = g_audio_rd.load(std::memory_order_acquire);
-    return wr - rd;
+    return g_audio_q_count.load(std::memory_order_acquire);
 }
 
 void audio_pause(bool paused) {

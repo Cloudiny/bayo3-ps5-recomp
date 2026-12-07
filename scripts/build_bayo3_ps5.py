@@ -150,6 +150,7 @@ PS5_CPP_SOURCES: tuple[str, ...] = (
     "ps5/movie_ps5.cpp",
     "ps5/hud_menu_ps5.cpp",
     "ps5/framegen_ps5.cpp",
+    "ps5/panel_blend_ps5.cpp",
 )
 
 PS5_C_SOURCES: tuple[str, ...] = (
@@ -538,9 +539,50 @@ __asm__(
 
     nvn_vk_src = (UPSTREAM_ROOT / "runtime/src/nvn/nvn_vk.cpp").read_text(encoding="utf-8")
     nvn_vk_patched = nvn_vk_src.replace(
-        "    const int32_t x = (int32_t(g_sc_extent.width) - bw) / 2, y = (int32_t(g_sc_extent.height) - bh) / 2;",
+        "#if defined(__linux__) && !defined(__ANDROID__)\n"
+        "    // RADV decodes ASTC on the GPU when asked",
+        "#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__PROSPERO__)\n"
+        "    // RADV decodes ASTC on the GPU when asked",
+        1,
+    )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;",
+        "        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;",
+        1,
+    )
+    nvn_vk_patched = nvn_vk_patched.replace(
+        "    transition(cb, g_panel, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);\n"
+        "    transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);\n"
+        "    const float scale = std::min({1.0f, float(g_sc_extent.width) * 0.94f / float(w), float(g_sc_extent.height) * 0.94f / float(h)});\n"
+        "    const int32_t bw = int32_t(float(w) * scale), bh = int32_t(float(h) * scale);\n"
+        "    const int32_t x = (int32_t(g_sc_extent.width) - bw) / 2, y = (int32_t(g_sc_extent.height) - bh) / 2;\n"
+        "    VkImageBlit blit{};\n"
+        "    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};\n"
+        "    blit.srcOffsets[1] = {int32_t(w), int32_t(h), 1};\n"
+        "    blit.dstOffsets[0] = {x, y, 0}, blit.dstOffsets[1] = {x + bw, y + bh, 1};\n"
+        "    p_vkCmdBlitImage(cb, g_panel.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,\n"
+        "                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);\n"
+        "    transition(cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);",
+        "    transition(cb, g_panel, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);\n"
+        "    const float scale = std::min({1.0f, float(g_sc_extent.width) * 0.94f / float(w), float(g_sc_extent.height) * 0.94f / float(h)});\n"
+        "    const int32_t bw = int32_t(float(w) * scale), bh = int32_t(float(h) * scale);\n"
         "    const int32_t x = plat::settings_panel_open() ? (int32_t(g_sc_extent.width) - bw) / 2 : 28;\n"
-        "    const int32_t y = plat::settings_panel_open() ? (int32_t(g_sc_extent.height) - bh) / 2 : 24;",
+        "    const int32_t y = plat::settings_panel_open() ? (int32_t(g_sc_extent.height) - bh) / 2 : 24;\n"
+        "    bool blended = false;\n"
+        "#if defined(__PROSPERO__)\n"
+        "    blended = ps5_panel_alpha_blend(g_device, cb, dst.image, g_sc_format, g_sc_extent,\n"
+        "                                    g_panel.image, g_panel.format, x, y, bw, bh);\n"
+        "#endif\n"
+        "    if (!blended) {\n"
+        "        transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);\n"
+        "        VkImageBlit blit{};\n"
+        "        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};\n"
+        "        blit.srcOffsets[1] = {int32_t(w), int32_t(h), 1};\n"
+        "        blit.dstOffsets[0] = {x, y, 0}, blit.dstOffsets[1] = {x + bw, y + bh, 1};\n"
+        "        p_vkCmdBlitImage(cb, g_panel.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,\n"
+        "                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);\n"
+        "        transition(cb, dst, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);\n"
+        "    }",
         1,
     )
     fg_decl = (
@@ -550,6 +592,8 @@ __asm__(
         "                                    VkSwapchainKHR swapchain, const std::vector<VkImage> &sc_images,\n"
         "                                    VkExtent2D sc_extent, VkImage src_img, uint32_t src_w, uint32_t src_h,\n"
         "                                    VkImageLayout src_layout, const int32_t *crop);\n"
+        "bool ps5_panel_alpha_blend(VkDevice dev, VkCommandBuffer cb, VkImage dst_img, VkFormat sc_fmt, VkExtent2D sc_ext,\n"
+        "                           VkImage panel_img, VkFormat panel_fmt, int32_t x, int32_t y, int32_t bw, int32_t bh);\n"
         "#endif\n"
     )
     nvn_vk_patched = nvn_vk_patched.replace(
