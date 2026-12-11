@@ -183,9 +183,9 @@ def download_and_extract_sdk(
                     out_fp.write(chunk)
                     h.update(chunk)
         except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403, 404) and "github.com" in resolved_url and not token:
+            if exc.code in (401, 403, 404) and not token:
                 raise RuntimeError(
-                    f"HTTP {exc.code} downloading {resolved_url}. Set GITEA_TOKEN / PS5_SDK_TOKEN if private, "
+                    f"HTTP {exc.code} downloading {resolved_url}. Set PS5_SDK_TOKEN if private, "
                     "make the Gitea release public, or build from official sources (ps5-payload-dev/sdk + mihawk-99/PS5_Vulkan)."
                 ) from exc
             raise
