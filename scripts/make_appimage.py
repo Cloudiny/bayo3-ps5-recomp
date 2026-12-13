@@ -229,6 +229,11 @@ def stage_appdir(
         (share_root / "third_party").mkdir(parents=True, exist_ok=True)
         _copy_clean_tree(upstream_src, share_root / "third_party" / "upstream")
 
+    vk_headers_src = PROJECT_ROOT / "third_party" / "vulkan-headers"
+    if vk_headers_src.is_dir():
+        (share_root / "third_party").mkdir(parents=True, exist_ok=True)
+        _copy_clean_tree(vk_headers_src, share_root / "third_party" / "vulkan-headers")
+
     for doc_name in ("port_config.json", "LICENSE", "LICENSE-MIT", "NOTICE", "CREDITS.md", "README.md", "PORT_BOOTSTRAP.md", "requirements.txt"):
         src_doc = PROJECT_ROOT / doc_name
         if src_doc.is_file():

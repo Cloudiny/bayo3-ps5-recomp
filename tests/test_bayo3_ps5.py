@@ -297,3 +297,22 @@ def test_default_ps_prompts_mod_config_and_fault_tolerance(tmp_path, monkeypatch
     )
     assert res_fail is None
     assert any("skipped" in m.lower() for m in msgs)
+
+
+def test_bundled_vulkan_headers_match_vk_gen(tmp_path):
+    from scripts.build_bayo3_ps5 import PROJECT_ROOT, stage_ps5_headers
+
+    vk_core = PROJECT_ROOT / "third_party" / "vulkan-headers" / "include" / "vulkan" / "vulkan_core.h"
+    assert vk_core.is_file(), "Khronos C Vulkan-Headers must be vendored under third_party/vulkan-headers/"
+    vk_text = vk_core.read_text(encoding="utf-8", errors="ignore")
+    for pfn in (
+        "PFN_vkClearShaderInstrumentationMetricsARM",
+        "PFN_vkCmdBeginConditionalRendering2EXT",
+        "PFN_vkCmdBeginCustomResolveEXT",
+        "PFN_vkCmdBeginGpaSampleAMD",
+    ):
+        assert pfn in vk_text, f"Bundled vulkan_core.h missing {pfn} required by vk_gen.h"
+
+    inc = stage_ps5_headers(tmp_path / "work")
+    staged_vk = (inc / "vulkan").resolve()
+    assert staged_vk == vk_core.parent.resolve()

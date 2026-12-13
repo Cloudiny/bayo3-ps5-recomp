@@ -193,18 +193,28 @@ def stage_ps5_headers(work_root: Path) -> Path:
     nx_dir = inc_root / "nx"
     nx_dir.mkdir(parents=True, exist_ok=True)
 
-    # Symlink /usr/local/include or /usr/include Vulkan headers (never expose host /usr/include to x86_64-sie-ps5!)
+    # Prefer bundled Khronos Vulkan-Headers (v1.4.363) so cross-compilation never breaks on
+    # older host OS (e.g. Ubuntu 24.04 = 1.3.275) or WSL2 rootfs Vulkan headers (Issue #1).
+    # Never expose host /usr/include directly to x86_64-sie-ps5!
+    vk_bases: list[Path] = [PROJECT_ROOT / "third_party" / "vulkan-headers" / "include"]
+    for env_key in ("BAYO3_VULKAN_INCLUDE_DIR", "PS5_VULKAN_INCLUDE_DIR"):
+        env_dir = os.environ.get(env_key, "").strip()
+        if env_dir:
+            vk_bases.append(Path(env_dir).expanduser())
+    vk_bases.extend([Path("/usr/local/include"), Path("/usr/include")])
+
     for name in ("vulkan", "vk_video"):
-        sys_dir = next(
-            (base / name for base in (Path("/usr/local/include"), Path("/usr/include")) if (base / name).is_dir()),
-            None,
-        )
+        sys_dir = next((base / name for base in vk_bases if (base / name).is_dir()), None)
         if sys_dir is not None:
             dst_dir = inc_root / name
             if dst_dir.is_symlink():
                 dst_dir.unlink()
-            if not dst_dir.exists():
+            elif dst_dir.is_dir():
+                shutil.rmtree(dst_dir)
+            try:
                 dst_dir.symlink_to(sys_dir)
+            except OSError:
+                shutil.copytree(sys_dir, dst_dir)
 
     upstream_rt = UPSTREAM_ROOT / "runtime" / "include" / "nx" / "runtime.h"
     src_text = upstream_rt.read_text(encoding="utf-8")
