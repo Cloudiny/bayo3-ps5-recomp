@@ -316,3 +316,12 @@ def test_bundled_vulkan_headers_match_vk_gen(tmp_path):
     inc = stage_ps5_headers(tmp_path / "work")
     staged_vk = (inc / "vulkan").resolve()
     assert staged_vk == vk_core.parent.resolve()
+
+
+def test_build_bayo3_script_adds_project_root_to_sys_path():
+    from builder import PROJECT_ROOT
+
+    src = (PROJECT_ROOT / "scripts" / "build_bayo3_ps5.py").read_text(encoding="utf-8")
+    assert "if str(PROJECT_ROOT) not in sys.path:" in src
+    wsl_src = (PROJECT_ROOT / "builder" / "wsl_entry.py").read_text(encoding="utf-8")
+    assert 'os.environ["PYTHONPATH"]' in wsl_src
