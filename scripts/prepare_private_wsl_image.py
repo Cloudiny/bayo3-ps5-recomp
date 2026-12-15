@@ -84,7 +84,7 @@ apt-get update
 apt-get install -y --no-install-recommends \\
   build-essential clang lld ninja-build git curl ca-certificates \\
   tar zstd xz-utils unzip python3 python3-pip python3-venv python3-pil \\
-  libvulkan-dev glslang-tools spirv-tools
+  libvulkan-dev glslang-tools spirv-tools p7zip-full
 
 if apt-cache show dotnet-sdk-10.0 >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends dotnet-sdk-10.0

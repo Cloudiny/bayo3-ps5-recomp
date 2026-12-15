@@ -325,3 +325,6 @@ def test_build_bayo3_script_adds_project_root_to_sys_path():
     assert "if str(PROJECT_ROOT) not in sys.path:" in src
     wsl_src = (PROJECT_ROOT / "builder" / "wsl_entry.py").read_text(encoding="utf-8")
     assert 'os.environ["PYTHONPATH"]' in wsl_src
+    assert 'include_prompts=bool(options.get("include_prompts", False))' in wsl_src
+    gb_src = (PROJECT_ROOT / "builder" / "gamebanana.py").read_text(encoding="utf-8")
+    assert 'shutil.which("tar") if os.name == "nt"' in gb_src

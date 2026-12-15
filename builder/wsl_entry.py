@@ -231,6 +231,7 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         fps_hud_pos=str(options.get("fps_hud_pos", DEFAULT_HUD_POS)),
         audio_volume=int(options.get("audio_volume", 100)),
         storage_root=storage_root,
+        include_prompts=bool(options.get("include_prompts", False)),
         include_shaders=include_shaders,
         shaders_dir=shaders_dir,
         jobs=options.get("jobs"),
