@@ -5,13 +5,22 @@
 [![Target: PlayStation 5 (RADV NAVI21)](https://img.shields.io/badge/Target-PS5%20Fat%2FSlim%2FPro%20(RADV%20NAVI21)-00439C.svg)](docs/ps5_vk_caps.json)
 [![Title ID: PPSA99204](https://img.shields.io/badge/PS5%20Title%20ID-PPSA99204-d9a441.svg)](port_config.json)
 
-Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-platform Desktop Builder (**Linux AppImage & Offline Windows x64 WSL2 ZIP**) for **Bayonetta 3 (Nintendo Switch v1.2.0, `01004a4010fea000`)**, built on [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp) and `ps5-switch-recomp-template`.
+Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-platform Desktop Builder (**Linux `.AppImage` & Windows 10/11 via [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows)**) for **Bayonetta 3 (Nintendo Switch v1.2.0, `01004a4010fea000`)**, built on [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp) and `ps5-switch-recomp-template`.
 
 > **Legal Notice:** This repository contains **zero** copyrighted game files, NSO binaries, RomFS archives, encryption keys (`prod.keys` / `title.keys`), pre-compiled shaders, `eboot.bin`, or copyrighted artwork. You must supply your own legally obtained, **decrypted** Bayonetta 3 v1.2.0 (`exefs/` + `romfs/`) dump.
 
 ---
 
-## Release v0.1.0 Highlights
+## Quick Start — Desktop Builder (Windows 10/11 & Linux)
+
+- **Windows 10 / 11:** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** (one universal offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports), select **`PPSA99204` — Bayonetta 3**, and click **Launch →**.
+- **Linux (`x86_64`):** Download **`PS5Bayo3Builder-v0.1.2-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
+
+> **ES:** En **Windows 10/11**, usa el hub universal **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →** (descarga y verifica por SHA-256 el `.AppImage` de este repositorio automáticamente). En **Linux**, ejecuta directamente el `.AppImage` de [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) o ábrelo desde el mismo hub.
+
+---
+
+## Release Highlights
 
 - **100% Self-Contained Pipeline:** Fresh clones bundle `third_party/upstream/`, framework-dependent MIT `.NET 10` `tools/bayo3_shader_harness/`, `tools/ufs2tool/`, `tools/nxshader/` Kraken source builder, and procedural Umbran Triple-Moon 4K `BC7_UNORM` artwork. Only the open-source `ps5-kit-v1` SDK (`ps5-kit-v1.tar.zst`) is shipped separately in the same `v0.1.0` release.
 - **Native 1440p–4K @ 60 FPS (No FrameGen):**
@@ -112,31 +121,21 @@ BAYO3_PS5_SDK_SRC=~/ps5-kit ./out/PS5Bayo3Builder-v0.1.0-linux-x64.AppImage
 .venv/bin/python -m builder.cli --build --build-ffpkg --game-dir /path/to/bayo3_1.2.0_decrypted --storage /mnt/ext1
 ```
 
-### 3. Package Complete Offline Windows x64 WSL2 ZIP
-
-```bash
-# Complete Offline Windows x64 Builder (PS5Bayo3Builder.exe + runtime + project + wsl-rootfs.tar + ps5-kit-v1.tar.zst)
-.venv/bin/python scripts/prepare_private_wsl_image.py --docker --out out
-.venv/bin/python scripts/make_windows_builder.py \
-  --rootfs out/wsl-rootfs.tar \
-  --rootfs-sha256 out/wsl-rootfs.tar.sha256 \
-  --package-manifest out/wsl-rootfs-packages.txt \
-  --sdk-archive out/ps5-kit-v1.tar.zst \
-  --out out/PS5Bayo3Builder-v0.1.0-windows-x64.zip
-```
-
 ---
 
-## Windows 10/11 Setup & Usage (Complete Offline WSL2 Builder)
+## Windows 10/11 Setup & Usage (via Universal `PS5RecompHub`)
+
+This port ships **one lightweight Linux `.AppImage`** (`~6 MB`) that powers **both Linux and Windows 10/11** with 100% feature parity — per-game `~720 MB` Windows builder ZIPs are deprecated in favor of the single shared hub **[`Cloudiny/ps5-recomp-windows`](https://github.com/Cloudiny/ps5-recomp-windows)** (`PS5RecompHub`).
 
 1. Enable **WSL2** on Windows 10 (2004+) / Windows 11 64-bit by running in **PowerShell as Administrator**:
    ```powershell
    wsl --install --no-distribution
    ```
    Reboot if prompted and verify `wsl --status` reports Default Version `2` (Intel VT-x / AMD-V enabled in BIOS).
-2. Download and extract **all files** from `PS5Bayo3Builder-v0.1.0-windows-x64.zip` into a short writable folder (e.g., `C:\PS5Bayo3Builder\`).
-3. Launch **`PS5Bayo3Builder.exe`**. On first build or Verify Kit, the builder automatically imports its private `PS5Bayo3Builder-v2` Ubuntu 24.04 WSL2 distro under `%LOCALAPPDATA%\PS5Bayo3Builder\wsl\` along with the bundled `ps5-kit-v1` SDK — never altering personal WSL distributions.
-4. For advanced details, see [docs/windows-offline-release.md](docs/windows-offline-release.md).
+2. Download and install **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** once (bundles the shared `PS5RecompHub-v2` Ubuntu 24.04 WSL2 distro, `ps5-kit-v1` SDK, and embedded Python/PyQt6).
+3. Launch **`PS5RecompHub.exe`**, select **`PPSA99204` — Bayonetta 3**, and click **Launch →**. The hub automatically downloads and SHA-256-verifies this repository's `.AppImage` and opens the native Bayonetta 3 PS5 Builder GUI.
+
+> **ES:** En **Windows 10/11** ya no se sube un ZIP pesado por juego: instala una sola vez **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →**. Cada actualización del `.AppImage` de este repo aplica automáticamente tanto en Linux como en Windows 10/11.
 
 ---
 
