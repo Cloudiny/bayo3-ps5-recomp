@@ -14,7 +14,7 @@ Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-plat
 ## Quick Start — Desktop Builder (Windows 10/11 & Linux)
 
 - **Windows 10 / 11:** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** (one universal offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports), select **`PPSA99204` — Bayonetta 3**, and click **Launch →**.
-- **Linux (`x86_64`):** Download **`PS5Bayo3Builder-v0.1.2-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
+- **Linux (`x86_64`):** Download **`PS5Bayo3Builder-v0.1.3-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
 
 > **ES:** En **Windows 10/11**, usa el hub universal **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →** (descarga y verifica por SHA-256 el `.AppImage` de este repositorio automáticamente). En **Linux**, ejecuta directamente el `.AppImage` de [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) o ábrelo desde el mismo hub.
 
@@ -134,8 +134,9 @@ This port ships **one lightweight Linux `.AppImage`** (`~6 MB`) that powers **bo
    Reboot if prompted and verify `wsl --status` reports Default Version `2` (Intel VT-x / AMD-V enabled in BIOS).
 2. Download and install **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** once (bundles the shared `PS5RecompHub-v2` Ubuntu 24.04 WSL2 distro, `ps5-kit-v1` SDK, and embedded Python/PyQt6).
 3. Launch **`PS5RecompHub.exe`**, select **`PPSA99204` — Bayonetta 3**, and click **Launch →**. The hub automatically downloads and SHA-256-verifies this repository's `.AppImage` and opens the native Bayonetta 3 PS5 Builder GUI.
+   - **Updating to a new release:** The green `✓ vX.Y.Z` badge on the card displays your **locally cached** `.AppImage` version. To pull a newly published release, simply click **Launch →** — `PS5RecompHub` automatically queries GitHub Releases, downloads and verifies the newest `.AppImage`, and updates the badge.
 
-> **ES:** En **Windows 10/11** ya no se sube un ZIP pesado por juego: instala una sola vez **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →**. Cada actualización del `.AppImage` de este repo aplica automáticamente tanto en Linux como en Windows 10/11.
+> **ES:** En **Windows 10/11** ya no se sube un ZIP pesado por juego: instala una sola vez **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →**. La etiqueta verde `✓ vX.Y.Z` en la tarjeta muestra la versión **en caché local**; al presionar **Launch →**, el hub consulta GitHub automáticamente, descarga la versión más reciente del `.AppImage` y actualiza la etiqueta.
 
 ---
 
