@@ -163,6 +163,27 @@ PS5_C_SOURCES: tuple[str, ...] = (
 )
 
 
+def available_ram_bytes() -> int:
+    """Return live available RAM in bytes from Linux /proc/meminfo (fallback: 8 GiB)."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * 1024
+    except OSError:
+        pass
+    return 8 * (1024**3)
+
+
+def default_jobs(budget_mib: int = 768, reserve_mib: int = 1024) -> int:
+    """Compute RAM-safe parallel clang worker count from live MemAvailable (Rule 12c)."""
+    nproc = os.cpu_count() or 4
+    avail_mib = available_ram_bytes() // (1024 * 1024)
+    usable_mib = max(budget_mib, avail_mib - reserve_mib)
+    return min(nproc, max(1, usable_mib // max(1, budget_mib)))
+
+
 def resolve_ps5_sdk(cli_sdk: Path | None = None) -> Path:
     candidates = [
         cli_sdk,
@@ -1927,17 +1948,29 @@ __asm__(
 
     if not runtime_only and gen_root is not None:
         gen_dir = gen_root / "gen" if (gen_root / "gen").is_dir() else gen_root
+        gen_units: list[tuple[str, Path]] = []
         for mod in ("main", "subsdk0", "sdk"):
             mod_dir = gen_dir / mod
             if not mod_dir.is_dir():
                 raise FileNotFoundError(f"Missing generated module directory: {mod_dir}")
-            for src in sorted(mod_dir.glob("*.cpp")):
-                obj = obj_root / "gen" / mod / f"{src.stem}.o"
-                obj.parent.mkdir(parents=True, exist_ok=True)
-                raw = src.read_bytes()
-                rule = "cxx_gen_eh" if (b"try {" in raw or b"throw;" in raw) else "cxx_gen"
-                lines.append(f"build {_ninja_escape(obj)}: {rule} {_ninja_escape(src)}")
-                all_objs.append(obj)
+            for src in mod_dir.glob("*.cpp"):
+                gen_units.append((mod, src))
+
+        def _safe_size(p: Path) -> int:
+            try:
+                return p.stat().st_size
+            except OSError:
+                return 0
+
+        # Rule 12c: schedule largest generated C++20 units first (LPT) to avoid a single-core long tail.
+        gen_units.sort(key=lambda item: (-_safe_size(item[1]), item[0], item[1].name))
+        for mod, src in gen_units:
+            obj = obj_root / "gen" / mod / f"{src.stem}.o"
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            raw = src.read_bytes()
+            rule = "cxx_gen_eh" if (b"try {" in raw or b"throw;" in raw) else "cxx_gen"
+            lines.append(f"build {_ninja_escape(obj)}: {rule} {_ninja_escape(src)}")
+            all_objs.append(obj)
 
     ninja_path = work_root / "build.ninja"
     ninja_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -2129,7 +2162,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-toolchain", action="store_true", help="Verify PS5 C++20 cross-compilation of ps5/*.cpp bridge only")
     ap.add_argument("--runtime-only", action="store_true", help="Compile all upstream runtime + PS5 C++20 objects via Ninja without lifting/linking game modules")
     ap.add_argument("--skip-lift", action="store_true", help="Reuse existing <out-dir>/.work/bayo3_gen generated C++20 tree")
-    ap.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 8, help="Parallel Ninja compile jobs")
+    ap.add_argument("--jobs", "-j", type=int, default=None, help="Parallel Ninja compile jobs (default: RAM-aware MemAvailable sizing)")
     ap.add_argument("--smoke", action="store_true", help="Build Phase 0 Smoke FSELF (PPSA99204)")
     args = ap.parse_args(argv)
 
@@ -2148,9 +2181,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.runtime_only:
+        compile_jobs = args.jobs if (args.jobs and args.jobs > 0) else default_jobs()
+        avail_mib = available_ram_bytes() // (1024 * 1024)
         ninja_file, objs = generate_ninja_build(sdk, work_root, None, runtime_only=True)
-        print(f"[bayo3-ps5] Compiling {len(objs)} runtime + PS5 objects via Ninja (-j {args.jobs})...")
-        subprocess.run(["ninja", "-f", str(ninja_file), "-j", str(args.jobs)], check=True)
+        print(f"[bayo3-ps5] Compiling {len(objs)} runtime + PS5 objects via Ninja (-j {compile_jobs}, MemAvailable={avail_mib} MiB)...")
+        subprocess.run(["ninja", "-f", str(ninja_file), "-j", str(compile_jobs)], check=True)
         print(f"[bayo3-ps5] ALL {len(objs)} runtime + PS5 objects compiled cleanly for x86_64-sie-ps5!")
         return 0
 
@@ -2202,9 +2237,12 @@ def main(argv: list[str] | None = None) -> int:
         if moved_prev and gen_backup.exists():
             shutil.rmtree(gen_backup, ignore_errors=True)
 
+    # Rule 12c: size parallel clang jobs from live MemAvailable *after* Python lifter subprocess exits.
+    compile_jobs = args.jobs if (args.jobs and args.jobs > 0) else default_jobs()
+    avail_mib = available_ram_bytes() // (1024 * 1024)
     ninja_file, objs = generate_ninja_build(sdk, work_root, gen_root, runtime_only=False)
-    print(f"[bayo3-ps5] Compiling {len(objs)} PS5 C++20/C objects via Ninja (-j {args.jobs})...")
-    subprocess.run(["ninja", "-f", str(ninja_file), "-j", str(args.jobs)], check=True)
+    print(f"[bayo3-ps5] Compiling {len(objs)} PS5 C++20/C objects via Ninja (-j {compile_jobs}, MemAvailable={avail_mib} MiB)...")
+    subprocess.run(["ninja", "-f", str(ninja_file), "-j", str(compile_jobs)], check=True)
 
     eboot = link_and_sign_fself(sdk, work_root, objs, out_dir)
     emit_ps5_title_support_files(sdk, out_dir, gen_root)

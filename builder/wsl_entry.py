@@ -184,8 +184,9 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
     raw_game = options.get("game_dir") or options.get("game_input")
     shaders_dir: Path | None = options.get("shaders_dir") or options.get("shader_cache_dir")
     storage_root = str(options.get("storage_root", "/mnt/ext1"))
-    include_shaders = bool(options.get("include_shaders", True))
-    out_ffpkg = options.get("out_ffpkg") or options.get("ffpkg_out")
+    eboot_only = bool(options.get("eboot_only", False))
+    include_shaders = False if eboot_only else bool(options.get("include_shaders", True))
+    out_ffpkg = None if eboot_only else (options.get("out_ffpkg") or options.get("ffpkg_out"))
 
     def _log_build(line: str) -> None:
         _emit_progress(15, line)
@@ -198,7 +199,7 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         _emit_progress(5, "[1/7] Resolving game dump...")
         resolved_game = game_source.resolve_game_source(
             raw_game,
-            work_dir=title_dir.parent / "extracted-dumps",
+            work_dir=title_dir / ".work" / "extracted-dumps",
             upstream_root=cli.resolve_upstream_root(),
             keys_path=options.get("keys_path"),
             log_cb=_log_build,
@@ -219,8 +220,13 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         )
         return convert("-w", pkg_path)
 
-    _emit_progress(15, f"[2/7] Running {APP_NAME} PS5 build pipeline...")
-    ffpkg_target = out_ffpkg if options.get("pack_ffpkg") else None
+    _emit_progress(
+        15,
+        f"[2/7] Running {APP_NAME} Fast Update (eboot.bin only)..."
+        if eboot_only
+        else f"[2/7] Running {APP_NAME} PS5 build pipeline...",
+    )
+    ffpkg_target = out_ffpkg if (options.get("pack_ffpkg") and not eboot_only) else None
     eboot = cli.run_build_pipeline(
         game_dir=resolved_game,
         title_dir=title_dir,
@@ -238,6 +244,7 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         artwork_options=_artwork_options_from_dict(options),
         keys_path=options.get("keys_path"),
         build_ffpkg_out=ffpkg_target,
+        eboot_only=eboot_only,
         log_cb=_log_build,
     )
 

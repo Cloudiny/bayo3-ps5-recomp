@@ -460,6 +460,81 @@ def _has_exefs(game_dir: Path) -> bool:
     return False
 
 
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    """Hardlink *src* to *dst* when on the same filesystem, falling back to shutil.copy2."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file():
+        try:
+            s_st, d_st = src.stat(), dst.stat()
+            if s_st.st_ino == d_st.st_ino and s_st.st_dev == d_st.st_dev:
+                return
+            if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
+                return
+        except OSError:
+            pass
+        dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _sync_tree_link_or_copy(src_dir: Path, dst_dir: Path) -> int:
+    """Mirror all regular files from *src_dir* into *dst_dir* via hardlink-or-copy."""
+    count = 0
+    for fpath in sorted(src_dir.rglob("*")):
+        if not fpath.is_file():
+            continue
+        rel = fpath.relative_to(src_dir)
+        _link_or_copy_file(fpath, dst_dir / rel)
+        count += 1
+    return count
+
+
+def stage_loose_data_dir(
+    title_dir: Path,
+    effective_game_dir: Path,
+    resolved_shaders_dir: Path | None,
+    *,
+    include_shaders: bool = True,
+    log_cb=None,
+) -> Path:
+    """Stage complete self-contained PS5 data payload under sibling ``data_<data_slug_underscored>/`` (Rule 12b)."""
+    from scripts.bayo3_preflight_audit import locate_exefs_romfs
+
+    data_dir = title_dir.parent / f"data_{DATA_SLUG.replace('-', '_')}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    _, romfs_src = locate_exefs_romfs(effective_game_dir)
+    if romfs_src is not None and romfs_src.is_dir():
+        n_rom = _sync_tree_link_or_copy(romfs_src, data_dir / "extract" / "romfs")
+        if log_cb is not None:
+            log_cb(f"[loose] Staged RomFS ({n_rom} files) -> {data_dir / 'extract' / 'romfs'}")
+
+    analysis_src = title_dir / "analysis"
+    if analysis_src.is_dir():
+        n_an = _sync_tree_link_or_copy(analysis_src, data_dir / "analysis")
+        if log_cb is not None:
+            log_cb(f"[loose] Staged analysis ({n_an} files) -> {data_dir / 'analysis'}")
+
+    if include_shaders and resolved_shaders_dir is not None and resolved_shaders_dir.is_dir():
+        n_spv = _sync_tree_link_or_copy(resolved_shaders_dir, data_dir / "spirv")
+        if log_cb is not None:
+            log_cb(f"[loose] Staged SPIR-V shaders ({n_spv} files) -> {data_dir / 'spirv'}")
+
+    mods_src = title_dir / "mods"
+    if mods_src.is_dir() and any(mods_src.iterdir()):
+        n_mods = _sync_tree_link_or_copy(mods_src, data_dir / "mods")
+        if log_cb is not None:
+            log_cb(f"[loose] Staged mods ({n_mods} files) -> {data_dir / 'mods'}")
+
+    ini_src = title_dir / INI_NAME
+    if ini_src.is_file():
+        _link_or_copy_file(ini_src, data_dir / INI_NAME)
+
+    return data_dir
+
+
 def run_build_pipeline(
     *,
     game_dir: Path,
@@ -480,10 +555,11 @@ def run_build_pipeline(
     artwork_options: ArtworkOptions | None = None,
     keys_path: Path | None = None,
     build_ffpkg_out: Path | None = None,
+    eboot_only: bool = False,
     log_cb=None,
 ) -> Path:
     """Build Bayonetta 3 PS5 FSELF, offline SPIR-V shaders, bayo3.ini, 4K BC7 artwork, and optional .ffpkg."""
-    _ = frame_gen, include_prompts, prompts_layout, prompts_dir  # FrameGen intentionally removed for Bayo3
+    _ = frame_gen, prompts_layout, prompts_dir  # FrameGen intentionally removed for Bayo3
 
     def _log(msg: str) -> None:
         if log_cb is not None:
@@ -541,7 +617,7 @@ def run_build_pipeline(
         build_cmd.extend(["--jobs", str(jobs)])
     _run_logged(build_cmd, cwd=sub_cwd, env=env, log_cb=log_cb)
 
-    if include_shaders:
+    if include_shaders and not eboot_only:
         _log(f"Preparing offline Bayonetta 3 SPIR-V shaders -> {resolved_shaders_dir}...")
         shader_cmd = [
             sys.executable,
@@ -568,7 +644,14 @@ def run_build_pipeline(
     generate_port_artwork(title_dir / "sce_sys", options=artwork_options)
     generate_ps5_home_dds(title_dir / "sce_sys", options=artwork_options)
 
-    if build_ffpkg_out is not None:
+    if not eboot_only and include_prompts and DEFAULT_PS_PROMPTS_MOD is not None:
+        ensure_default_ps_prompts_mod(
+            title_dir / "mods",
+            spec=DEFAULT_PS_PROMPTS_MOD,
+            progress_cb=lambda _pct, msg: _log(msg),
+        )
+
+    if not eboot_only and build_ffpkg_out is not None:
         _log(f"Packing ShadowMountPlus .ffpkg -> {build_ffpkg_out}...")
         build_ffpkg(
             title_dir,
@@ -577,12 +660,13 @@ def run_build_pipeline(
             out_ffpkg=build_ffpkg_out,
             progress_cb=log_cb,
         )
-
-    if include_prompts and DEFAULT_PS_PROMPTS_MOD is not None:
-        ensure_default_ps_prompts_mod(
-            title_dir / "mods",
-            spec=DEFAULT_PS_PROMPTS_MOD,
-            progress_cb=lambda _pct, msg: _log(msg),
+    elif not eboot_only:
+        stage_loose_data_dir(
+            title_dir,
+            effective_game_dir,
+            resolved_shaders_dir,
+            include_shaders=include_shaders,
+            log_cb=_log,
         )
 
     return title_dir / "eboot.bin"
@@ -597,6 +681,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check", action="store_true", help="Verify SDK, upstream, harness, ufs2tool, and caps.")
     parser.add_argument("--show-layout", action="store_true", help=f"Print <storage>/homebrew/{TITLE_ID}/ and <storage>/{DATA_SLUG}/ tree.")
     parser.add_argument("--build", action="store_true", help=f"Run full PS5 Vulkan build, {INI_NAME}, and artwork.")
+    parser.add_argument("--eboot-only", action="store_true", help="Fast Update: compile eboot.bin + .ini + sce_sys only (skip shaders/RomFS/.ffpkg).")
     parser.add_argument("--build-ffpkg", action="store_true", help=f"Also pack {TITLE_ID}.ffpkg (ShadowMountPlus all-in-one).")
     parser.add_argument("--ffpkg-out", type=Path, default=None, help="Explicit output path for generated .ffpkg image.")
     parser.add_argument("--deploy-ftp", metavar="IP", default=None, help="Deploy bundle to PS5 IP over passive FTP.")
@@ -703,7 +788,8 @@ def main(argv: list[str] | None = None) -> int:
             jobs=args.jobs,
             artwork_options=artwork_opts,
             keys_path=args.keys,
-            build_ffpkg_out=ffpkg_target if args.build_ffpkg else None,
+            build_ffpkg_out=ffpkg_target if (args.build_ffpkg and not args.eboot_only) else None,
+            eboot_only=args.eboot_only,
             log_cb=print,
         )
         print(f"{t['build_done']} {eboot}")
