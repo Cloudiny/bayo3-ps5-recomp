@@ -579,8 +579,13 @@ def run_build_pipeline(
     sdk_dir = resolve_sdk_dir()
 
     env = os.environ.copy()
+    py_entries = [str(PROJECT_ROOT)]
+    pydeps_dir = PROJECT_ROOT / "_pydeps"
+    if pydeps_dir.is_dir():
+        py_entries.append(str(pydeps_dir))
     prev_py = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{PROJECT_ROOT}{os.pathsep}{prev_py}" if prev_py else str(PROJECT_ROOT)
+    existing_parts = [p for p in prev_py.split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join(py_entries + [p for p in existing_parts if p not in py_entries])
     env[f"{ENV_PREFIX}_PS5_SDK_SRC"] = str(sdk_dir)
     env[f"{ENV_PREFIX}_UPSTREAM_SRC"] = str(upstream_root)
     env["PS5_SDK_SRC"] = str(sdk_dir)

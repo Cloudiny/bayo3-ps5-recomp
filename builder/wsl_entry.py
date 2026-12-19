@@ -176,10 +176,15 @@ def dispatch(action: str, options: dict[str, Any]) -> Any:
         return readiness_fn()
 
     os.environ["PYTHONUNBUFFERED"] = "1"
-    proj_root = str(Path(__file__).resolve().parent.parent)
+    proj_root_path = Path(__file__).resolve().parent.parent
+    py_entries = [str(proj_root_path)]
+    pydeps_dir = proj_root_path / "_pydeps"
+    if pydeps_dir.is_dir():
+        py_entries.append(str(pydeps_dir))
     prev_py = os.environ.get("PYTHONPATH", "")
-    if proj_root not in prev_py.split(os.pathsep):
-        os.environ["PYTHONPATH"] = f"{proj_root}{os.pathsep}{prev_py}" if prev_py else proj_root
+    existing_parts = [p for p in prev_py.split(os.pathsep) if p]
+    merged_py = py_entries + [p for p in existing_parts if p not in py_entries]
+    os.environ["PYTHONPATH"] = os.pathsep.join(merged_py)
     title_dir: Path = options["title_dir"]
     raw_game = options.get("game_dir") or options.get("game_input")
     shaders_dir: Path | None = options.get("shaders_dir") or options.get("shader_cache_dir")

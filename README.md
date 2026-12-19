@@ -4,6 +4,7 @@
 [![Upstream: aoxzh/bayo3-recomp](https://img.shields.io/badge/Upstream-aoxzh%2Fbayo3--recomp-9b5de5.svg)](https://github.com/aoxzh/bayo3-recomp)
 [![Target: PlayStation 5 (RADV NAVI21)](https://img.shields.io/badge/Target-PS5%20Fat%2FSlim%2FPro%20(RADV%20NAVI21)-00439C.svg)](docs/ps5_vk_caps.json)
 [![Title ID: PPSA99204](https://img.shields.io/badge/PS5%20Title%20ID-PPSA99204-d9a441.svg)](port_config.json)
+[![Buy Me a Coffee](https://img.shields.io/badge/Support-Buy%20Me%20a%20Coffee-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/Cloudiny)
 
 Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-platform Desktop Builder (**Linux `.AppImage` & Windows 10/11 via [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows)**) for **Bayonetta 3 (Nintendo Switch v1.2.0, `01004a4010fea000`)**, built on [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp) and `ps5-switch-recomp-template`.
 
@@ -14,7 +15,7 @@ Native PlayStation 5 (Fat / Slim / Pro) static recompilation port and cross-plat
 ## Quick Start — Desktop Builder (Windows 10/11 & Linux)
 
 - **Windows 10 / 11:** Download and launch **[`PS5RecompHub` (`Cloudiny/ps5-recomp-windows`)](https://github.com/Cloudiny/ps5-recomp-windows/releases)** (one universal offline WSL2 + `ps5-kit-v1` hub for all Cloudiny PS5 ports), select **`PPSA99204` — Bayonetta 3**, and click **Launch →**.
-- **Linux (`x86_64`):** Download **`PS5Bayo3Builder-v0.1.3-linux-x64.AppImage`** from [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) (or launch it through [`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)).
+- **Linux (`x86_64`):** Use **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)** (recommended) or download the headless **`PS5Bayo3Builder-v0.1.4-linux-x64.AppImage`** directly from [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases).
 
 > **ES:** En **Windows 10/11**, usa el hub universal **[`PS5RecompHub`](https://github.com/Cloudiny/ps5-recomp-windows/releases)**, elige **`PPSA99204` — Bayonetta 3** y haz clic en **Launch →** (descarga y verifica por SHA-256 el `.AppImage` de este repositorio automáticamente). En **Linux**, ejecuta directamente el `.AppImage` de [Releases](https://github.com/Cloudiny/bayo3-ps5-recomp/releases) o ábrelo desde el mismo hub.
 
@@ -144,3 +145,9 @@ This port ships **one lightweight Linux `.AppImage`** (`~6 MB`) that powers **bo
 
 - PS5 platform layer, Builder GUI, GameBanana integration, and packaging scripts are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)) with **GPLv3 Section 7(b) Author Attribution** ([NOTICE](NOTICE)): the brief PS5 startup boot toast, in-game Umbran Menu credit (`GITHUB.COM/CLOUDINY`), and Builder repo attribution are designated as *Appropriate Legal Notices* and must be preserved in redistributed or modified builds.
 - Vendored upstream components from [`aoxzh/bayo3-recomp`](https://github.com/aoxzh/bayo3-recomp), `SuperMarioWonderRecomp`, and `Witch-Time` preserve their original **MIT** ([LICENSE-MIT](LICENSE-MIT)) and **GPL-3.0-or-later** notices; bundled MIT SPIR-V translator notices live under `tools/bayo3_shader_harness/LICENSE.*`; see [CREDITS.md](CREDITS.md) and `third_party/upstream/docs/LICENSING.md`.
+
+---
+
+## Support (Optional)
+
+All PS5 static recompilations and `PS5RecompHub` are 100% free and open-source. If you enjoy these ports and want to support ongoing hardware testing and development: [Buy Me a Coffee](https://buymeacoffee.com/Cloudiny).
